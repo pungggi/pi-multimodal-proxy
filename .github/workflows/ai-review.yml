@@ -24,6 +24,8 @@ on:
 permissions:
   contents: read
   pull-requests: write
+  # PR-Labels (ai-review:pending/done) laufen über den issues-Endpoint.
+  issues: write
 
 concurrency:
   # Manuelle Mehrfach-Auslösungen desselben PRs stapeln nicht: die neueste gewinnt.
