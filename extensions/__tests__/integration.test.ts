@@ -298,16 +298,16 @@ describe("integration: pHash + hamming distance", () => {
 		assert.ok(d1 < d2, "more different hashes should have larger distance");
 	});
 
-	it("computePHash returns hex or null", async () => {
-		// Create a small image for pHash
+	it("computePHash returns a hex hash under the native ESM test loader", async () => {
+		// Regression: imghash ships a CommonJS `export =` API. Plain Node ESM exposes
+		// it only as `default`, so the loader used to find no `hash` and computePHash
+		// silently returned null outside jiti, the extension host's loader.
 		const { Image } = await import("imagescript");
 		const img = new Image(64, 64);
 		const encoded = Buffer.from(await img.encode(1));
 		const hash = await computePHash(encoded);
-		// May be null if imghash fails, but should not throw
-		if (hash !== null) {
-			assert.ok(/^[0-9a-f]+$/i.test(hash), `hash should be hex: ${hash}`);
-		}
+		assert.ok(hash !== null, "pHash must not silently turn off outside jiti");
+		assert.ok(/^[0-9a-f]+$/i.test(hash), `hash should be hex: ${hash}`);
 	});
 });
 

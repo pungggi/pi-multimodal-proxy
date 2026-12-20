@@ -120,7 +120,7 @@ function visionCandidate(
 	provider: string,
 	modelId: string,
 	apiKey: string,
-	headers: ProviderHeaders,
+	headers: ProviderHeaders | undefined,
 	request: Context,
 ): BoundVisionCandidate {
 	return {
@@ -193,9 +193,12 @@ async function completeVision(
 }
 
 import type {
+	AgentToolResult,
 	BeforeAgentStartEvent,
 	BeforeAgentStartEventResult,
 	ContextEvent,
+	ContextEventResult,
+	ContextWithSystemEvent,
 	ExtensionAPI,
 	ExtensionContext, ModelRegistry,
 	SessionCompactEvent,
@@ -816,9 +819,9 @@ function trackScheduleFlips(ctx: ExtensionContext, config: VisionConfig, quiet =
 			const ov = state.scheduleOverrides[slot]!;
 			const pastWindowEnd = ov.expiresAt !== undefined && now.getTime() >= ov.expiresAt;
 			if (current[slot] !== ov.entryIndex) {
-				delete state.scheduleOverrides[slot]!;
+				delete state.scheduleOverrides[slot];
 			} else if (pastWindowEnd) {
-				delete state.scheduleOverrides[slot]!;
+				delete state.scheduleOverrides[slot];
 				// Same index re-matched: without a notice the schedule would resume
 				// silently and the user's manual pick would vanish unexplained.
 				timeExpired.push(slot);
@@ -1222,6 +1225,8 @@ async function analyzeImages(
 		);
 		return null;
 	}
+	// Captured for the per-image closures below: narrowing does not cross into them.
+	const apiKey = auth.apiKey;
 
 	ctx.ui.notify(
 		`[multimodal-proxy] Analyzing ${pluralImages(images.length)} via ${visionModel.name ?? modelLabel(config)}...`,
@@ -1259,7 +1264,7 @@ async function analyzeImages(
 				ctx,
 				config,
 				ctx.sessionManager.getEntries(),
-				visionCandidate(ctx, visionModel, config.provider, config.modelId, auth.apiKey, auth.headers, {
+				visionCandidate(ctx, visionModel, config.provider, config.modelId, apiKey, auth.headers, {
 					systemPrompt: config.systemPrompt,
 					messages: [
 						{
@@ -1492,7 +1497,7 @@ async function callXaiStt(
 	// xAI requires language when format=true. Default to English until language auto-detection
 	// is supported for formatted STT responses.
 	form.append("language", "en");
-	form.append("file", new Blob([bytes], { type: mimeType }), filename);
+	form.append("file", new Blob([new Uint8Array(bytes)], { type: mimeType }), filename);
 	const response = await fetch("https://api.x.ai/v1/stt", {
 		method: "POST",
 		headers: xaiHeaders(apiKey, headers),
@@ -1949,6 +1954,17 @@ async function analyzeVideoViaXaiResponsesFile(
  * text plus optional machine-readable fields for programmatic callers
  * (pi ≥ 0.99 codemode scripts receive `structuredContent` instead of text).
  */
+/**
+ * Pi's `structuredContent` type. Both tools build the schema-shaped result as a
+ * plain record whose optional keys may hold `undefined`; JSON serialization
+ * drops those on the way to a script, so the record is asserted here, once,
+ * at the boundary to the host.
+ */
+type StructuredContent = NonNullable<AgentToolResult["structuredContent"]>;
+
+/** Pi's tool `usage` type: generate_image forwards what generateImages() reported. */
+type ToolUsage = AgentToolResult["usage"];
+
 interface AnalyzeImageOutcome {
 	/** Model-facing text: the analysis fence, or the error message. */
 	text: string;
@@ -2239,7 +2255,10 @@ async function handleAnalyzeImage(
 	}
 
 	// Validate crops: one form per entry, no duplicate indices, all in range
-	let crops: CropEntry[] | undefined;
+	// Telemetry reads an entry's form (region / normalized / pixels). CropEntry is
+	// a union by presence of exactly one of those keys, so read them through an
+	// optional view instead of narrowing at each use.
+	let crops: Array<CropEntry & { region?: unknown; normalized?: unknown }> | undefined;
 	if (cropArgs && cropArgs.length > 0) {
 		const checked = checkCropEntries(cropArgs, imageRefs.length);
 		if (!checked.ok) return analysisError(checked.error);
@@ -2320,7 +2339,7 @@ async function handleAnalyzeImage(
 	const groundingFormat = getGroundingFormat(config, visionProvider, visionModelId);
 
 	// Apply crops and build per-image payloads
-	const imagePayloads: { image: PiAiImage; hash: string; meta: ImageMeta | undefined; crop?: ReturnType<typeof resolveCropEntry> }[] = [];
+	const imagePayloads: { image: PiAiImage; hash: string; meta?: ImageMeta | undefined; crop?: ReturnType<typeof resolveCropEntry> }[] = [];
 	for (let i = 0; i < resolvedImages.length; i++) {
 		const entry = resolvedImages[i];
 		const cropEntry = crops?.find((c) => c.image_index === i);
@@ -2559,6 +2578,9 @@ interface EditorAutocompleteProvider {
 	shouldTriggerFileCompletion?(lines: string[], cursorLine: number, cursorCol: number): boolean;
 }
 
+/** The before_agent_start variant that starts from a user message; custom runs carry no prompt. */
+type UserStartEvent = Extract<BeforeAgentStartEvent, { messageType: "user" }>;
+
 export default function (pi: ExtensionAPI) {
 	let _toolRegistered = false;
 	let _generateToolRegistered = false;
@@ -2666,9 +2688,9 @@ export default function (pi: ExtensionAPI) {
 		_textLoadTried = true;
 		void import("@earendil-works/pi-tui")
 			.then((m) => {
-				const ctor = (
-					m as { Text?: new (text: string, paddingX?: number, paddingY?: number) => ComponentLike }
-				).Text;
+				// Only the constructor shape this extension calls is relied on: pi-tui's
+				// Text renders `readonly string[]`, which ComponentLike does not spell.
+				const ctor = (m as { Text?: unknown }).Text as typeof _textCtor;
 				if (ctor) _textCtor = ctor;
 			})
 			.catch(() => {
@@ -3040,14 +3062,14 @@ export default function (pi: ExtensionAPI) {
 
 					// Runtime check - tool may have been disabled mid-session
 					if (config.tool !== "on" || config.mode === "off") {
-						return { content: [{ type: "text" as const, text: "Error: analyze_image tool is currently disabled. Use /multimodal-proxy tool on to enable." }], isError: true };
+						return { content: [{ type: "text" as const, text: "Error: analyze_image tool is currently disabled. Use /multimodal-proxy tool on to enable." }], isError: true, details: undefined };
 					}
 
 					// Rate limit per turn
 					const state = getSessionState(extCtx);
 					state.toolCallCount++;
 					if (state.toolCallCount > MAX_TOOL_CALLS_PER_TURN) {
-						return { content: [{ type: "text" as const, text: `Error: analyze_image call limit reached (${MAX_TOOL_CALLS_PER_TURN} per turn). Rephrase your question or try in the next turn.` }], isError: true };
+						return { content: [{ type: "text" as const, text: `Error: analyze_image call limit reached (${MAX_TOOL_CALLS_PER_TURN} per turn). Rephrase your question or try in the next turn.` }], isError: true, details: undefined };
 					}
 
 					// Sync cache size with current config
@@ -3062,10 +3084,12 @@ export default function (pi: ExtensionAPI) {
 						// `structuredContent` carries the outputSchema-shaped result for
 						// codemode scripts. Older hosts ignore both fields.
 						...(outcome.isError ? { isError: true } : {}),
-						...(outcome.structured ? { structuredContent: outcome.structured } : {}),
+						...(outcome.structured ? { structuredContent: outcome.structured as StructuredContent } : {}),
 						// `details` feeds the transcript renderer (pi ≥ 1.0.1) without
-						// the model seeing it; heavy fields (text, images) are stripped.
-						...(outcome.structured ? { details: analyzeDetailsForTranscript(outcome.structured) } : {}),
+						// the model seeing it; heavy fields (text, images) are stripped. Pi's
+						// AgentToolResult declares it as required: always present, undefined when
+						// there is nothing to render.
+						details: outcome.structured ? analyzeDetailsForTranscript(outcome.structured) : undefined,
 					};
 				},
 			});
@@ -3098,6 +3122,7 @@ export default function (pi: ExtensionAPI) {
 								},
 							],
 							isError: true,
+							details: undefined,
 						};
 					}
 
@@ -3113,6 +3138,7 @@ export default function (pi: ExtensionAPI) {
 								},
 							],
 							isError: true,
+							details: undefined,
 						};
 					}
 
@@ -3120,11 +3146,11 @@ export default function (pi: ExtensionAPI) {
 					return {
 						content: outcome.content,
 						...(outcome.isError ? { isError: true } : {}),
-						...(outcome.structured ? { structuredContent: outcome.structured } : {}),
+						...(outcome.structured ? { structuredContent: outcome.structured as StructuredContent } : {}),
 						// `details` feeds the transcript renderer (pi ≥ 1.0.1) and is
 						// persisted: ids, dimensions, and cost, without the image bytes.
-						...(outcome.structured ? { details: generateDetailsForTranscript(outcome.structured) } : {}),
-						...(outcome.usage !== undefined ? { usage: outcome.usage } : {}),
+						details: outcome.structured ? generateDetailsForTranscript(outcome.structured) : undefined,
+						...(outcome.usage !== undefined ? { usage: outcome.usage as ToolUsage } : {}),
 					};
 				},
 			});
@@ -3205,8 +3231,11 @@ export default function (pi: ExtensionAPI) {
 			// messageType at all, keep the prompt path. With promptText "" every
 			// path/URL extraction below yields nothing, so the event.prompt writes
 			// (guarded by non-empty accepted lists) stay unreachable on custom runs.
-			const isCustomRun = (event as { messageType?: unknown }).messageType === "custom";
-			const promptText = isCustomRun ? "" : (event.prompt ?? "");
+			const isCustomRun = event.messageType === "custom";
+			// Only the user-started variant carries prompt and images; on a custom run
+			// the code below reads them as absent, exactly as before.
+			const userEvent = event as UserStartEvent;
+			const promptText = isCustomRun ? "" : (userEvent.prompt ?? "");
 
 			// Collect images: structured attachments (or, on custom runs, the
 			// starting message's image blocks) + file paths detected in prompt text.
@@ -3216,7 +3245,7 @@ export default function (pi: ExtensionAPI) {
 			const pathDetectionOn = config.pathDetection === "on";
 			const images: (PiAiImage | LegacyImage)[] = isCustomRun
 				? extractCustomMessageImages((event as { message?: { content?: unknown } }).message?.content)
-				: [...(event.images ?? [])];
+				: [...(userEvent.images ?? [])];
 			const filePaths = pathDetectionOn ? extractCandidateImagePaths(promptText) : [];
 			const acceptedPaths: string[] = [];
 			for (const fp of filePaths) {
@@ -3261,7 +3290,7 @@ export default function (pi: ExtensionAPI) {
 
 			// Strip media paths from prompt text
 			if (acceptedMediaPaths.length > 0) {
-				event.prompt = stripMediaPaths(event.prompt, acceptedMediaPaths);
+				userEvent.prompt = stripMediaPaths(userEvent.prompt, acceptedMediaPaths);
 			}
 
 			// ── Detect & download media URLs (YouTube, etc.) ─────────────────
@@ -3313,7 +3342,7 @@ export default function (pi: ExtensionAPI) {
 					}
 				}
 				if (acceptedMediaUrls.length > 0) {
-					event.prompt = stripMediaPaths(event.prompt, acceptedMediaUrls);
+					userEvent.prompt = stripMediaPaths(userEvent.prompt, acceptedMediaUrls);
 				}
 			}
 
@@ -3321,8 +3350,8 @@ export default function (pi: ExtensionAPI) {
 			// regardless of whether vision-proxy stripping runs. Strip paths from the
 			// prompt text to avoid duplicate references.
 			if (acceptedPaths.length > 0) {
-				event.images = images as PiAiImage[];
-				event.prompt = stripImagePaths(event.prompt, acceptedPaths);
+				userEvent.images = images as PiAiImage[];
+				userEvent.prompt = stripImagePaths(userEvent.prompt, acceptedPaths);
 			}
 
 			if (images.length === 0 && mediaFiles.length === 0) return;
@@ -3893,7 +3922,7 @@ export default function (pi: ExtensionAPI) {
 	// affordance. Unlike the user-message path it survives compaction and also
 	// reaches vision-capable session models, where the strip path never fired.
 	// The handler never fires on older hosts, so behavior there is unchanged.
-	pi.on("context_with_system", async (event: { messages: unknown[] }, ctx: ExtensionContext) => {
+	pi.on("context_with_system", async (event: ContextWithSystemEvent, ctx: ExtensionContext): Promise<ContextEventResult | void> => {
 		const state = getSessionState(ctx);
 		if (!state.cwsSupported) {
 			state.cwsSupported = true;
@@ -3909,7 +3938,7 @@ export default function (pi: ExtensionAPI) {
 		const hint = `[vision-proxy] ${RECALL_HINT}`;
 		const last = messages[messages.length - 1];
 		if (last?.role === "system" && last.content === hint) return; // already present
-		return { messages: [...messages, { role: "system", content: hint }] };
+		return { messages: [...messages, { role: "system", content: hint }] } as ContextEventResult;
 	});
 
 	// ── /multimodal-proxy command ─────────────────────────────────────────
@@ -5235,7 +5264,7 @@ Use "*" or "all" to grant consent for all providers globally.`,
 				}
 
 				// Apply crops
-				const imagePayloads: { image: PiAiImage; hash: string; meta: ImageMeta | undefined; crop?: ReturnType<typeof resolveCropEntry> }[] = [];
+				const imagePayloads: { image: PiAiImage; hash: string; meta?: ImageMeta | undefined; crop?: ReturnType<typeof resolveCropEntry> }[] = [];
 				for (let i = 0; i < resolvedImages.length; i++) {
 					const entry = resolvedImages[i]!;
 					const cropEntry = parsed.crops?.find((c) => c.image_index === i);

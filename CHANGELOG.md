@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **`npm run typecheck` gates CI and the release workflow**. `tsc` runs strict with isolated modules over the shipped sources (`extensions/*.ts`; the tests are not part of the gate yet). The host types are pinned to Pi 1.10.0 through `@earendil-works/pi-ai` and `@earendil-works/pi-coding-agent` as devDependencies, so the check sees the host that is actually in use instead of the peers frozen in the lockfile.
+  - **34 existing type errors resolved**. Almost all were typing-only: narrowing lost in closures, outdated annotations (`CropEntry`, the worker message), a `Buffer` where a `BlobPart` is required, and `details` / `structuredContent` / `usage` aligned with Pi's `AgentToolResult`. Two small side effects: tool error results now carry `details: undefined`, which is how they serialize anyway, and the JPEG quality is rounded and clamped to 1..100 before it reaches ImageScript.
+  - **Why a gate at all**: `tsc` reports the argument shift behind issue #49 at all five call sites. The package had no typecheck before.
+
 ### Fixed
 
 - **The fallback vision model now takes over when the primary fails (issue #49)**. It had never been used since it shipped in 1.16.0: `completeVision()` declared one parameter more than its five call sites passed, so every call arrived with its arguments shifted by one. The failover gate compared the fallback's input modalities against a label string and never let a fallback through.
@@ -15,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - **Cache hits name the model that answered**: a repeated `analyze_image` call served from the session cache reports the fallback model in its telemetry and structured result when the fallback produced the cached answer.
   - **Video and audio keep their behaviour**: the media path retries transient errors on the video model and does not fail over. The file is sent as native video/audio bytes that only a video-capable model accepts, while the fallback slot holds a vision model.
 - **The retry and failover rules live in `extensions/vision-failover.ts`**, apart from the extension host, so tests can load them without Pi. The consent gate, the model registry and the API-key lookup stay in `vision-proxy.ts` unchanged. 31 new tests cover both failure paths, the retry budget, cancellation and the four fallback gates (695 in total).
+- **Perceptual hashing works under a native ESM loader**. `imghash` ships a CommonJS `export =` API that plain Node ESM exposes only as `default`, so `computePHash` found no `hash` outside jiti and silently returned null. The loader accepts both shapes now, and the test no longer tolerates a null hash.
 
 ## [1.27.0] - 2026-12-20
 
