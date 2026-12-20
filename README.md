@@ -201,7 +201,7 @@ Legacy alias: /vision-proxy <args> works identically.
 
 When an env var is set, the matching `/multimodal-proxy` subcommand is locked.
 
-For one-shot sessions you can also toggle tools per invocation (Pi ≥ 1.1.0): `pi -t -analyze_image` removes the re-query tool from the default selection, `pi -t +analyze_image` adds it back to a trimmed one. This complements the persistent `/multimodal-proxy tool off` and `PI_VISION_PROXY_TOOL=off`, which survive across sessions.
+For one-shot sessions you can also toggle tools per invocation (Pi ≥ 1.1.0): `pi -t -analyze_image` removes the re-query tool from the default selection, `pi -t +analyze_image` adds it back to a trimmed one, and `pi -t +generate_image` declares `generate_image`, which is otherwise reached only from codemode scripts (see [Tools and prompt cost](#tools-and-prompt-cost)). This complements the persistent `/multimodal-proxy tool off` and `PI_VISION_PROXY_TOOL=off`, which survive across sessions.
 
 ## How it works — Images
 
@@ -239,6 +239,15 @@ User sends prompt + image(s)
         ├─ Max 10 tool calls per turn (rate limit)
         └─ Returned in <vision_proxy_analysis> fence with metadata
 ```
+
+### Tools and prompt cost
+
+A declared tool's description and schema go out with every request, so each
+one stays as small as a correct call allows. The two tools together cost
+about 700 tokens per request (1,384 in 1.26.2).
+
+- **`analyze_image` stays declared**: it answers most calls, so the model needs it at hand. Every parameter and crop form is kept; the text just repeats less.
+- **`generate_image` is a codemode tool** (Pi ≥ 0.99): scripts call `tools.generate_image(...)` after `api("multimodal-proxy")`, and Pi lists the `multimodal-proxy` namespace in its codemode section. Each call costs money, which the namespace line, the tool's description and its guidelines all say before the call. The tool is declared only in a session that names it, for example `pi -t +generate_image`.
 
 ### Session image recall
 
