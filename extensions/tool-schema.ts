@@ -77,8 +77,8 @@ const BoxSchema = (description: string) =>
 
 /**
  * One `crop` entry. The three forms are optional keys of one object rather
- * than a union of three objects: a union repeats `image_index` in every branch
- * and cost about 60 more tokens per request. The schema still requires the
+ * than a union of three objects, which repeats `image_index` in every branch
+ * and costs about 60 more tokens per request. The schema still requires the
  * index, bounds it, types every box, and rejects unknown keys; "exactly one
  * form per entry" is what it gives up, so `checkCropEntries` (internal.ts)
  * enforces that with a recovery-style error before anything is cropped.
@@ -110,8 +110,6 @@ export const AnalyzeImageParams = Type.Object({
 	),
 	reason: Type.Optional(Type.String({ description: "Logged for analytics only" })),
 });
-
-export type AnalyzeImageArgs = Static<typeof AnalyzeImageParams>;
 
 /**
  * outputSchema of analyze_image (pi ≥ 0.99): codemode scripts and other
@@ -213,8 +211,6 @@ export const GenerateImageParams = Type.Object({
 	reason: Type.Optional(Type.String({ description: "Logged for analytics only" })),
 });
 
-export type GenerateImageArgs = Static<typeof GenerateImageParams>;
-
 /**
  * outputSchema of generate_image: codemode scripts receive this
  * structuredContent instead of the text + image blocks.
@@ -245,10 +241,10 @@ export const GenerateImageOutput = Type.Object({
 export const GENERATE_IMAGE_TOOL: ToolDeclaration<typeof GenerateImageParams> = {
 	name: "generate_image",
 	label: "Generate Image",
-	// Not declared. It cost about 280 tokens on every request while going
-	// uncalled for a month, and every call costs money. Scripts call it as
-	// `tools.generate_image(...)`; a session that wants it declared names it in
-	// `--tools +generate_image` or `defaultTools`.
+	// Not declared. It cost 310 tokens on every request (the audit's measure)
+	// while going uncalled for a month, and every call costs money. Scripts call
+	// it as `tools.generate_image(...)`; a session that wants it declared names
+	// it in `--tools +generate_image` or `defaultTools`.
 	exposure: "codemode",
 	description: [
 		// Codemode's `api()` summaries and search hits show the first sentence
@@ -256,7 +252,7 @@ export const GENERATE_IMAGE_TOOL: ToolDeclaration<typeof GenerateImageParams> = 
 		"Generate images with the session's image models; each call costs money, so use it only when the user asks for an image to be created.",
 		"",
 		"`prompt` says what to draw; `model` optionally picks an image-generation model as provider/model-id.",
-		"Returns the generated images plus stable `image=\"<id>\"` ids that analyze_image can re-analyze or crop like any other image. In a script, show each image with `image(block)` over `result.images`.",
+		"Returns the generated images plus stable `image=\"<id>\"` ids that analyze_image can re-analyze or crop like any other image. In a script, show each image with `image(block)` over `result.images`; if the call resolves to text instead, the session's model cannot see images and the text holds their descriptions.",
 	].join("\n"),
 	promptSnippet: "Generate images with the session's image models",
 	promptGuidelines: [

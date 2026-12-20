@@ -3597,11 +3597,18 @@ const CROP_FORMS = ["region", "normalized", "pixels"] as const;
 /** The same names as prose, for error messages: `region, normalized, or pixels`. */
 const CROP_FORM_LIST = `${CROP_FORMS.slice(0, -1).join(", ")}, or ${CROP_FORMS[CROP_FORMS.length - 1]}`;
 
+/**
+ * A form counts only when it carries a value. `null` is an omitted optional
+ * on hosts that coerce, and a form without a value is no form.
+ */
+const present = <T>(value: T | null | undefined): value is T => value != null;
+
 /** Narrow a checked crop entry (exactly one form) to its `CropEntry` variant. */
 function toCropEntry(crop: CropEntryArg): CropEntry {
-	if (crop.region !== undefined) return { image_index: crop.image_index, region: crop.region };
-	if (crop.normalized !== undefined) return { image_index: crop.image_index, normalized: crop.normalized };
-	if (crop.pixels !== undefined) return { image_index: crop.image_index, pixels: crop.pixels };
+	const { region, normalized, pixels } = crop;
+	if (present(region)) return { image_index: crop.image_index, region };
+	if (present(normalized)) return { image_index: crop.image_index, normalized };
+	if (present(pixels)) return { image_index: crop.image_index, pixels };
 	// Unreachable for an entry that passed the form check in checkCropEntries.
 	throw new Error("Invalid CropEntry: must have exactly one of region, normalized, or pixels");
 }
@@ -3628,7 +3635,7 @@ export function checkCropEntries(
 		if (crop.image_index < 0 || crop.image_index >= imageCount) {
 			return { ok: false, error: `Error: crop image_index ${crop.image_index} is out of range (0-${imageCount - 1}).` };
 		}
-		const given = CROP_FORMS.filter((form) => crop[form] !== undefined);
+		const given = CROP_FORMS.filter((form) => present(crop[form]));
 		if (given.length !== 1) {
 			return {
 				ok: false,

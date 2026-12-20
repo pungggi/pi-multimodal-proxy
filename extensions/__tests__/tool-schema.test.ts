@@ -254,6 +254,19 @@ describe("checkCropEntries", () => {
 		assert.deepEqual(checkCropEntries(entries, 3), { ok: true, entries });
 	});
 
+	it("treats a null form as absent, as a host that coerces would", () => {
+		// Reachable only where nothing validates or coerces the arguments first.
+		const nullRegion = { image_index: 0, region: null } as unknown as CropEntryArg;
+		assert.deepEqual(checkCropEntries([{ ...nullRegion, normalized: BOX }], 1), {
+			ok: true,
+			entries: [{ image_index: 0, normalized: BOX }],
+		});
+		assert.deepEqual(checkCropEntries([nullRegion], 1), {
+			ok: false,
+			error: "Error: crop for image 0 must have exactly one of region, normalized, or pixels (got none).",
+		});
+	});
+
 	it("names the forms when an entry has none or several", () => {
 		assert.deepEqual(
 			checkCropEntries([{ image_index: 0 }], 1),
