@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- **`generate_image` is a codemode tool and is no longer declared to the model (breaking for sessions without codemode)**. Its declaration cost about 310 tokens on every request while the tool went uncalled for a month, and every call costs money. Scripts reach it as `tools.generate_image(...)`: Pi lists the `multimodal-proxy` namespace in its `codemode` section, and `api("multimodal-proxy")` returns the tool with its guidance. To keep the tool declared, name it in `pi -t +generate_image` or in the `defaultTools` setting. The `exposure` field needs Pi ≥ 0.99. Pi ≥ 1.9.0 lists only the namespace while `codemode.inlineBudget` stays at its default of 0, so only there do the tokens actually go away; an older Pi or a larger budget lists the declaration again.
+  - **The cost warning stays ahead of the call**: the namespace line, the first sentence of the description, the guidelines and the namespace instructions all say that each call costs money.
+  - **Scripts can show what they generate**: `structuredContent.images[]` is now a list of image blocks (`type`, `data`, `mimeType`) with the recall `id` and dimensions added, so `image(block)` shows each one. Pi hands scripts the structured result only, so without the bytes a script could not display its image. The transcript `details` still carry ids, dimensions and cost only.
+- **`analyze_image` declares about a third less, with every parameter and crop form kept**. Parameters went from 641 to 377 tokens and the description from 376 to 268. Measured as Pi sends it (`JSON.stringify({ name, description, parameters }).length / 3.5`, plus the line codemode appends to declared tools), the tool went from 1,074 to 701 tokens, and the two tools together from 1,384 to 701 per request.
+  - **A crop entry is one object**: `region`, `normalized` and `pixels` are optional keys next to `image_index`, instead of a union of three objects that each repeated `image_index`. The schema still requires and bounds the index, types both boxes and rejects unknown keys. "Exactly one form per entry" moved to the handler (`checkCropEntries`), which answers with an error that names the three forms.
+  - **Regions are a string `enum`** instead of 13 single-value literals.
+  - **No repetition**: the recall-id explanation and the crop preference order live in the description; parameter notes say only what a value must look like.
+- **The declarations live in `extensions/tool-schema.ts`**, apart from the extension host, so tests can load them without Pi. `extensions/__tests__/tool-schema.test.ts` (36 tests, 664 in total) pins the token budget, checks that the cost warning is in every place a script's author reads before calling `generate_image`, and compares crop acceptance with the union schema it replaced, case by case.
+
 ## [1.26.2] - 2026-11-08
 
 ### Fixed

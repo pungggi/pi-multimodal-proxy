@@ -11,6 +11,7 @@ import type { ImageContent as PiAiImage } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import imageSize from "image-size";
 import { Image } from "imagescript";
+import type { CropEntryArg, NamedRegion } from "./tool-schema.js";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -778,10 +779,11 @@ export function applyRecallCompletion(
 
 // ── Crop types ────────────────────────────────────────────────────────────
 
-export type NamedRegion =
-	| "top-left" | "top-right" | "bottom-left" | "bottom-right"
-	| "top" | "bottom" | "left" | "right" | "center"
-	| "top-half" | "bottom-half" | "left-half" | "right-half";
+/**
+ * The regions a crop may name. The declared schema owns the list
+ * (`NAMED_REGIONS` in tool-schema.ts); `REGION_MAP` must resolve each one.
+ */
+export type { NamedRegion };
 
 export type CropEntry = {
 	image_index: number;
@@ -3500,10 +3502,15 @@ const REGION_MAP: Record<NamedRegion, { x: number; y: number; width: number; hei
 	"right-half":   { x: 0.5, y: 0.0, width: 0.5, height: 1.0 },
 };
 
-const NAMED_REGIONS = new Set<string>(Object.keys(REGION_MAP));
+const KNOWN_REGIONS = new Set<string>(Object.keys(REGION_MAP));
 
 export function isValidNamedRegion(s: string): s is NamedRegion {
-	return NAMED_REGIONS.has(s);
+	return KNOWN_REGIONS.has(s);
+}
+
+/** Every region the crop resolver knows, to check against the declared schema. */
+export function namedRegions(): NamedRegion[] {
+	return Object.keys(REGION_MAP) as NamedRegion[];
 }
 
 /**
@@ -3582,6 +3589,64 @@ export function resolveCropEntry(crop: CropEntry, imgWidth: number, imgHeight: n
 		return result;
 	}
 	throw new Error("Invalid CropEntry: must have exactly one of region, normalized, or pixels");
+}
+
+/** The keys of a crop entry that choose its form. */
+const CROP_FORMS = ["region", "normalized", "pixels"] as const;
+
+/** The same names as prose, for error messages: `region, normalized, or pixels`. */
+const CROP_FORM_LIST = `${CROP_FORMS.slice(0, -1).join(", ")}, or ${CROP_FORMS[CROP_FORMS.length - 1]}`;
+
+/**
+ * A form counts only when it carries a value. `null` is an omitted optional
+ * on hosts that coerce, and a form without a value is no form.
+ */
+const present = <T>(value: T | null | undefined): value is T => value != null;
+
+/** Narrow a checked crop entry (exactly one form) to its `CropEntry` variant. */
+function toCropEntry(crop: CropEntryArg): CropEntry {
+	const { region, normalized, pixels } = crop;
+	if (present(region)) return { image_index: crop.image_index, region };
+	if (present(normalized)) return { image_index: crop.image_index, normalized };
+	if (present(pixels)) return { image_index: crop.image_index, pixels };
+	// Unreachable for an entry that passed the form check in checkCropEntries.
+	throw new Error("Invalid CropEntry: must have exactly one of region, normalized, or pixels");
+}
+
+/**
+ * Check the `crop` argument of analyze_image against the image list and
+ * narrow it to `CropEntry`s. The declared schema admits the three crop forms
+ * as optional keys of one object (a union of three objects repeats
+ * `image_index` in every branch and costs more per request), so "exactly one
+ * form per entry" is enforced here with a recovery-style error. Duplicate and
+ * out-of-range indices are rejected here too.
+ */
+export function checkCropEntries(
+	crops: readonly CropEntryArg[],
+	imageCount: number,
+): { ok: true; entries: CropEntry[] } | { ok: false; error: string } {
+	const seen = new Set<number>();
+	const entries: CropEntry[] = [];
+	for (const crop of crops) {
+		if (seen.has(crop.image_index)) {
+			return { ok: false, error: `Error: duplicate crop for image index ${crop.image_index}. At most one crop per image.` };
+		}
+		seen.add(crop.image_index);
+		if (crop.image_index < 0 || crop.image_index >= imageCount) {
+			return { ok: false, error: `Error: crop image_index ${crop.image_index} is out of range (0-${imageCount - 1}).` };
+		}
+		const given = CROP_FORMS.filter((form) => present(crop[form]));
+		if (given.length !== 1) {
+			return {
+				ok: false,
+				error:
+					`Error: crop for image ${crop.image_index} must have exactly one of ${CROP_FORM_LIST} ` +
+					`(got ${given.length > 0 ? given.join(" + ") : "none"}).`,
+			};
+		}
+		entries.push(toCropEntry(crop));
+	}
+	return { ok: true, entries };
 }
 
 /** Maximum length for telemetry fields stored in session entries. */
@@ -4402,6 +4467,26 @@ export function analyzeDetailsForTranscript(structured: Record<string, unknown>)
 	const rest: Record<string, unknown> = { ...structured };
 	delete rest.text;
 	delete rest.images;
+	return rest;
+}
+
+/**
+ * Copy of a structured generate_image result without the image bytes.
+ * Scripts need the bytes in `structuredContent` to show an image; `details` is
+ * persisted in the session log next to the result's image blocks, and the
+ * transcript renderer reads only ids, dimensions, and cost from it.
+ */
+export function generateDetailsForTranscript(structured: Record<string, unknown>): Record<string, unknown> {
+	const rest: Record<string, unknown> = { ...structured };
+	if (Array.isArray(rest.images)) {
+		rest.images = rest.images.map((image) => {
+			if (typeof image !== "object" || image === null) return image;
+			const display: Record<string, unknown> = { ...(image as Record<string, unknown>) };
+			delete display.data;
+			delete display.type;
+			return display;
+		});
+	}
 	return rest;
 }
 

@@ -239,7 +239,6 @@ import type {
 	ToolResultEvent,
 	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
 import {
 	buildAnalysisFence,
 	buildCompactionDigest,
@@ -259,6 +258,7 @@ import {
 	extractXaiResponsesText,
 	formatXaiSttTranscript,
 	analyzeDetailsForTranscript,
+	generateDetailsForTranscript,
 	formatAnalyzeImageCall,
 	formatAnalyzeImageResult,
 	formatGenerateImageCall,
@@ -347,6 +347,7 @@ import {
 	readPersistentFile,
 	resolveConfig,
 	resolveCropEntry,
+	checkCropEntries,
 	sanitize,
 	sanitizeForLog,
 	sanitizeProviderHeaders,
@@ -398,154 +399,14 @@ import {
 	type ScheduleOverrides,
 	type ScheduleSlotKey,
 } from "./internal.js";
-
-// ── Tool schema (TypeBox) ──────────────────────────────────────────────────
-
-const NamedRegionSchema = Type.Union(
-	[
-		Type.Literal("top-left"), Type.Literal("top-right"),
-		Type.Literal("bottom-left"), Type.Literal("bottom-right"),
-		Type.Literal("top"), Type.Literal("bottom"),
-		Type.Literal("left"), Type.Literal("right"),
-		Type.Literal("center"),
-		Type.Literal("top-half"), Type.Literal("bottom-half"),
-		Type.Literal("left-half"), Type.Literal("right-half"),
-	],
-	{ description: "Coarse named region" },
-);
-
-const CropEntrySchema = Type.Union([
-	Type.Object({
-		image_index: Type.Integer({ minimum: 0, description: "0-based index into the images array" }),
-		region: NamedRegionSchema,
-	}, { additionalProperties: false }),
-	Type.Object({
-		image_index: Type.Integer({ minimum: 0, description: "0-based index into the images array" }),
-		normalized: Type.Object({
-			x: Type.Number(), y: Type.Number(), width: Type.Number(), height: Type.Number(),
-		}),
-	}, { additionalProperties: false }),
-	Type.Object({
-		image_index: Type.Integer({ minimum: 0, description: "0-based index into the images array" }),
-		pixels: Type.Object({
-			x: Type.Number(), y: Type.Number(), width: Type.Number(), height: Type.Number(),
-		}),
-	}, { additionalProperties: false }),
-]);
-
-const AnalyzeImageParams = Type.Object({
-	images: Type.Array(Type.String(), {
-		description: "1..maxImagesPerCall image references. Each is either a file path, OR the `image=\"...\"` id from a prior <vision_proxy_description>/<vision_proxy_analysis>/<vision_proxy_joint_description> block to re-query an image already seen earlier in this session (no path or re-attachment needed).",
-		minItems: 1,
-		maxItems: 20,
-	}),
-	question: Type.String({ description: "Required, non-empty, max 4000 chars" }),
-	model: Type.Optional(Type.String({ description: "Optional; provider/model-id" })),
-	crop: Type.Optional(Type.Array(CropEntrySchema, { description: "Optional per-image crop" })),
-	reason: Type.Optional(Type.String({ description: "Optional; logged for analytics only" })),
-});
-
-/**
- * outputSchema of analyze_image (pi ≥ 0.99): codemode scripts and other
- * programmatic callers receive this structuredContent instead of the text
- * fence; the model still sees `content`. Declared but harmlessly ignored by
- * older hosts.
- */
-const AnalyzeImageOutput = Type.Object({
-	ok: Type.Boolean({ description: "Whether the analysis succeeded." }),
-	text: Type.String({ description: "The analysis text (same content the model sees, without the XML fence)." }),
-	error: Type.Optional(Type.String({ description: "Failure message, present when ok is false." })),
-	cached: Type.Optional(Type.Boolean({ description: "True when served from the per-session tool cache." })),
-	provider: Type.Optional(Type.String({ description: "Provider that answered (fallback-aware)." })),
-	model: Type.Optional(Type.String({ description: "Model id that answered (fallback-aware)." })),
-	latencyMs: Type.Optional(Type.Number()),
-	groundingFormat: Type.Optional(Type.String()),
-	images: Type.Optional(
-		Type.Array(
-			Type.Object({
-				id: Type.String({ description: "Stable image id usable for recall (image=\"...\")." }),
-				filename: Type.Optional(Type.String()),
-				width: Type.Optional(Type.Number()),
-				height: Type.Optional(Type.Number()),
-				crop: Type.Optional(
-					Type.Object(
-						{ x: Type.Number(), y: Type.Number(), width: Type.Number(), height: Type.Number() },
-						{
-							// PR #34 review: options argument, not a property — a raw-string
-							// "description" inside the properties map makes the schema invalid.
-							description:
-								"Absolute-pixel crop applied before the call; add (x, y) to returned coordinates to map back to the full image.",
-						},
-					),
-				),
-			}),
-		),
-	),
-});
-
-const TOOL_DESCRIPTION = [
-	"Targeted image analysis with cropping and model-native grounding support.",
-	"",
-	"Use it when (a) a cached image description lacks a detail you need, (b) you must compare or cross-reference images, or (c) you must focus on a region. The result is authoritative for the question asked; the cached generic description stays the default for everything else.",
-	"",
-	"Image references are file paths OR the `image=\"<id>\"` id carried by every `<vision_proxy_description>`/`<vision_proxy_analysis>`/`<vision_proxy_joint_description>` fence — pass an id to re-examine or crop an image the user shared earlier, even if it is no longer attached.",
-	"",
-	"Cropping, in order of preference (one crop per image, keyed by `image_index`):",
-	"- `region` — named cut (`top-left`, `bottom-right`, `center`, `right-half`, …) when you don't know the dimensions: `{ image_index: 0, region: \"bottom-right\" }`.",
-	"- `normalized` — `{ x, y, width, height }` as 0.0-1.0 fractions; the default for precise crops without dimensions.",
-	"- `pixels` — `{ x, y, width, height }` absolute; only with authoritative coordinates from a prior fence's `width`/`height` attributes or a grounded response.",
-	"",
-	"Fences carry `width`, `height`, and `filename`, and a crop adds `crop_origin=\"x,y\"` — add the origin to returned coordinates to map them back to the full image.",
-].join("\n");
+import {
+	ANALYZE_IMAGE_TOOL,
+	GENERATE_IMAGE_TOOL,
+	type CropEntryArg,
+} from "./tool-schema.js";
 
 /** Maximum analyze_image tool calls per agent turn. Prevents cost runaway. */
 const MAX_TOOL_CALLS_PER_TURN = 10;
-
-/**
- * generate_image parameters (Pi ≥ 1.0). Lean on purpose: pi 1.0's codemode
- * lists tool declarations under a 3000-token inline budget.
- */
-const GenerateImageParams = Type.Object({
-	prompt: Type.String({
-		description: "Required, non-empty, max 4000 chars. What to draw; include style and aspect-ratio cues the provider supports.",
-	}),
-	model: Type.Optional(
-		Type.String({
-			description: "Optional; provider/model-id of an image-generation model. Defaults to the first available (keyed) image model.",
-		}),
-	),
-	reason: Type.Optional(Type.String({ description: "Optional; logged for analytics only" })),
-});
-
-/**
- * outputSchema of generate_image: codemode scripts receive this
- * structuredContent instead of the text + image blocks.
- */
-const GenerateImageOutput = Type.Object({
-	ok: Type.Boolean({ description: "Whether generation succeeded." }),
-	error: Type.Optional(Type.String({ description: "Failure message, present when ok is false." })),
-	provider: Type.Optional(Type.String({ description: "Provider that generated the images." })),
-	model: Type.Optional(Type.String({ description: "Model id that generated the images." })),
-	images: Type.Optional(
-		Type.Array(
-			Type.Object({
-				id: Type.String({ description: "Stable image id usable for recall (image=\"...\") and analyze_image." }),
-				mimeType: Type.String(),
-				width: Type.Optional(Type.Number()),
-				height: Type.Optional(Type.Number()),
-			}),
-		),
-	),
-	costUSD: Type.Optional(Type.Number({ description: "Reported generation cost, when the provider returned usage." })),
-});
-
-const GENERATE_IMAGE_DESCRIPTION = [
-	"Generate images with the session's image-generation models (Pi ≥ 1.0, request-time credentials).",
-	"",
-	"`prompt` describes what to draw; `model` optionally picks an image-generation model (provider/model-id — defaults to the first available).",
-	"Returns image blocks attached to this result plus stable `image=\"<id>\"` ids that analyze_image can re-analyze or crop like any other image.",
-	"Each call costs money — use it when the user asks for an image to be created, not speculatively.",
-].join("\n");
 
 /** Default tool-result cache size; resized to config.cacheSize on first use. */
 const DEFAULT_TOOL_CACHE_SIZE = 50;
@@ -2334,9 +2195,13 @@ async function handleGenerateImage(
 		storeImageMeta(imageMeta, hash, b.data, `generated-${hash.slice(0, 8)}.${ext}`);
 		storeImageData(imageData, hash, b.data, b.mimeType);
 		const dims = imageMeta.get(hash);
+		// An image block (type/data/mimeType) with the recall id added: scripts
+		// show it with image(), which reads exactly those three fields.
 		structuredImages.push({
-			id: hash,
+			type: "image",
+			data: b.data,
 			mimeType: b.mimeType,
+			id: hash,
 			...(dims ? { width: dims.width, height: dims.height } : {}),
 		});
 	}
@@ -2374,14 +2239,14 @@ async function handleAnalyzeImage(
 		images: string[];
 		question: string;
 		model?: string;
-		crop?: CropEntry[];
+		crop?: CropEntryArg[];
 		reason?: string;
 	},
 	ctx: ExtensionContext,
 	pi: ExtensionAPI,
 	config: VisionConfig,
 ): Promise<AnalyzeImageOutcome> {
-	const { images: imageRefs, question, model: modelOverride, crop: crops, reason } = params;
+	const { images: imageRefs, question, model: modelOverride, crop: cropArgs, reason } = params;
 
 	if (!question || question.trim().length === 0) {
 		return analysisError("Error: question is required and must be non-empty.");
@@ -2396,18 +2261,12 @@ async function handleAnalyzeImage(
 		return analysisError(`Error: too many images (${imageRefs.length}). Maximum is ${config.maxImagesPerCall}.`);
 	}
 
-	// Validate crop indices: no duplicates, all in range
-	if (crops && crops.length > 0) {
-		const seen = new Set<number>();
-		for (const c of crops) {
-			if (seen.has(c.image_index)) {
-				return analysisError(`Error: duplicate crop for image index ${c.image_index}. At most one crop per image.`);
-			}
-			seen.add(c.image_index);
-			if (c.image_index < 0 || c.image_index >= imageRefs.length) {
-				return analysisError(`Error: crop image_index ${c.image_index} is out of range (0-${imageRefs.length - 1}).`);
-			}
-		}
+	// Validate crops: one form per entry, no duplicate indices, all in range
+	let crops: CropEntry[] | undefined;
+	if (cropArgs && cropArgs.length > 0) {
+		const checked = checkCropEntries(cropArgs, imageRefs.length);
+		if (!checked.ok) return analysisError(checked.error);
+		crops = checked.entries;
 	}
 
 	// Resolve model (override or default)
@@ -3199,31 +3058,7 @@ export default function (pi: ExtensionAPI) {
 		const shouldHaveTool = config.mode !== "off" && config.tool === "on";
 		if (shouldHaveTool && !_toolRegistered) {
 			pi.registerTool({
-				name: "analyze_image",
-				label: "Analyze Image",
-				description: TOOL_DESCRIPTION,
-				promptSnippet: "Targeted image analysis with crop and grounding support",
-				promptGuidelines: [
-					"Use analyze_image when you need specific details about an image that the cached description doesn't cover.",
-					"The tool supports cropping - use region, normalized, or pixel coordinates to focus on a specific area.",
-					"Results include image dimensions, filename, and grounding format metadata in the response fence.",
-				],
-				// pi ≥ 0.99 tool API: MCP-style hints (analysis is read-only but sends
-				// image data to the configured vision provider), a namespace grouping
-				// for codemode listings, and a structured output schema so codemode
-				// scripts receive machine-readable results. Older hosts ignore these.
-				annotations: {
-					readOnlyHint: true,
-					destructiveHint: false,
-					idempotentHint: false,
-					openWorldHint: true,
-				},
-				namespace: {
-					name: "multimodal-proxy",
-					description: "pi-multimodal-proxy media analysis (targeted image re-analysis with crop and grounding)",
-				},
-				outputSchema: AnalyzeImageOutput,
-				parameters: AnalyzeImageParams,
+				...ANALYZE_IMAGE_TOOL,
 				execute: async (_toolCallId, params, _signal, _onUpdate, extCtx) => {
 					const config = await resolveRuntimeConfig(extCtx);
 
@@ -3262,7 +3097,9 @@ export default function (pi: ExtensionAPI) {
 		}
 		// generate_image (Pi ≥ 1.0 only): registered alongside analyze_image
 		// when the runtime exposes ModelRegistry.generateImages; silently
-		// skipped on older hosts so the tool never appears there.
+		// skipped on older hosts so the tool never appears there. A codemode
+		// tool: callable from scripts as soon as it is registered, and declared
+		// only by a session that names it (see GENERATE_IMAGE_TOOL).
 		if (
 			shouldHaveTool &&
 			!_generateToolRegistered &&
@@ -3271,28 +3108,7 @@ export default function (pi: ExtensionAPI) {
 				"function"
 		) {
 			pi.registerTool({
-				name: "generate_image",
-				label: "Generate Image",
-				description: GENERATE_IMAGE_DESCRIPTION,
-				promptSnippet: "Generate images with the session's image-generation models",
-				promptGuidelines: [
-					"Use generate_image when the user explicitly asks to create an image; each call costs money.",
-					'Generated images carry image="<id>" ids and can be re-analyzed or cropped with analyze_image like any other image.',
-				],
-				// Cost-incurring content creation: not read-only. openWorldHint — the
-				// prompt leaves for the configured image provider.
-				annotations: {
-					readOnlyHint: false,
-					destructiveHint: false,
-					idempotentHint: false,
-					openWorldHint: true,
-				},
-				namespace: {
-					name: "multimodal-proxy",
-					description: "pi-multimodal-proxy media analysis (targeted image re-analysis with crop and grounding)",
-				},
-				outputSchema: GenerateImageOutput,
-				parameters: GenerateImageParams,
+				...GENERATE_IMAGE_TOOL,
 				execute: async (_toolCallId, params, _signal, _onUpdate, extCtx) => {
 					const config = await resolveRuntimeConfig(extCtx);
 
@@ -3329,9 +3145,9 @@ export default function (pi: ExtensionAPI) {
 						content: outcome.content,
 						...(outcome.isError ? { isError: true } : {}),
 						...(outcome.structured ? { structuredContent: outcome.structured } : {}),
-						// `details` feeds the transcript renderer (pi ≥ 1.0.1); the
-						// structured payload is already display-sized (ids, dims, cost).
-						...(outcome.structured ? { details: outcome.structured } : {}),
+						// `details` feeds the transcript renderer (pi ≥ 1.0.1) and is
+						// persisted: ids, dimensions, and cost, without the image bytes.
+						...(outcome.structured ? { details: generateDetailsForTranscript(outcome.structured) } : {}),
 						...(outcome.usage !== undefined ? { usage: outcome.usage } : {}),
 					};
 				},
