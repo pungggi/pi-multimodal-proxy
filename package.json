@@ -15,6 +15,7 @@
   "scripts": {
     "test": "node --experimental-strip-types --no-warnings --test extensions/__tests__/*.test.ts",
     "check": "node tools/check-syntax.mjs",
+    "typecheck": "tsc -p tsconfig.json",
     "prepublishOnly": "node -e \"if(!process.env.CI)throw new Error('publish via release.yml CI: push a v* tag. Manual npm publish is blocked.')\""
   },
   "pi": {
@@ -44,6 +45,9 @@
     "SECURITY-REVIEW.md"
   ],
   "devDependencies": {
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@types/node": "22.20.8",
     "typescript": "5.9"
   }
 }
