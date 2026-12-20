@@ -12,6 +12,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import imageSize from "image-size";
 import { Image } from "imagescript";
 import type { CropEntryArg, NamedRegion } from "./tool-schema.js";
+import type { JPEGQuality } from "imagescript";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -2118,7 +2119,7 @@ export function sanitizeSchedules(value: unknown): ModelSchedules | undefined {
 	if (!value || typeof value !== "object") return undefined;
 	const sources: Array<[ScheduleSlotKey, unknown]> = Array.isArray(value)
 		? SCHEDULE_SLOTS.map((slot) => [slot, value] as [ScheduleSlotKey, unknown])
-		: SCHEDULE_SLOTS.map((slot) => [slot, (value as Record<string, unknown>)[slot]]).filter((pair) => pair[1] !== undefined);
+		: SCHEDULE_SLOTS.map((slot) => [slot, (value as Record<string, unknown>)[slot]] as [ScheduleSlotKey, unknown]).filter((pair) => pair[1] !== undefined);
 	const out: ModelSchedules = {};
 	let any = false;
 	for (const [slot, raw] of sources) {
@@ -3879,7 +3880,7 @@ function releaseWorker(worker: NodeWorker): void {
 /** A crop or resize job for the decode worker (1.16.0 added the resize op). */
 type ImageWorkerTask =
 	| { op?: "crop"; bytes: ArrayBuffer; crop: ResolvedCrop; mimeType?: string; maxDim: number }
-	| { op: "resize"; bytes: ArrayBuffer; targetDim: number; mimeType?: string; maxDim: number };
+	| { op: "resize"; bytes: ArrayBuffer; targetDim: number; quality?: number; mimeType?: string; maxDim: number };
 
 /** Run one crop/resize task on a worker with a hard timeout. `reusable` is false on timeout/error. */
 function runCropTask(
@@ -3934,7 +3935,7 @@ async function cropInWorker(
 
 	// Detach a standalone, transferable copy of the bytes (Buffer pooling means
 	// imageBytes.buffer may be shared and unsafe to transfer directly).
-	const ab = imageBytes.buffer.slice(imageBytes.byteOffset, imageBytes.byteOffset + imageBytes.byteLength);
+	const ab = new Uint8Array(imageBytes).buffer;
 
 	const { result, reusable } = await runCropTask(
 		worker,
@@ -4036,6 +4037,14 @@ export function overUploadDim(
 	return Boolean(dims && (dims.width > config.maxUploadDim || dims.height > config.maxUploadDim));
 }
 
+/**
+ * ImageScript types its JPEG quality as the integers 1..100, the config carries
+ * a plain number: clamp and round before handing it over.
+ */
+function jpegQuality(quality: number): JPEGQuality {
+	return Math.min(100, Math.max(1, Math.round(quality))) as JPEGQuality;
+}
+
 /** In-thread decode → resize → JPEG encode, mirroring cropInThread. */
 async function resizeInThread(imageBytes: Buffer, targetDim: number, quality = 88): Promise<Buffer | null> {
 	const img = await decodeWithTimeout(imageBytes);
@@ -4045,7 +4054,7 @@ async function resizeInThread(imageBytes: Buffer, targetDim: number, quality = 8
 	const scale = Math.min(targetDim / img.width, targetDim / img.height, 1);
 	const w = Math.max(1, Math.round(img.width * scale));
 	const h = Math.max(1, Math.round(img.height * scale));
-	const encoded = await (scale >= 1 ? img : img.resize(w, h)).encodeJPEG(quality);
+	const encoded = await (scale >= 1 ? img : img.resize(w, h)).encodeJPEG(jpegQuality(quality));
 	return Buffer.from(encoded);
 }
 
@@ -4065,7 +4074,7 @@ async function resizeInWorker(
 		return WORKER_UNAVAILABLE;
 	}
 
-	const ab = imageBytes.buffer.slice(imageBytes.byteOffset, imageBytes.byteOffset + imageBytes.byteLength);
+	const ab = new Uint8Array(imageBytes).buffer;
 
 	const { result, reusable } = await runCropTask(
 		worker,
@@ -4202,20 +4211,33 @@ export async function downscaleForUpload(
 
 // ── Perceptual hashing (imghash) ────────────────────────────────────────────
 
-let _imghash: typeof import("imghash") | null = null;
+/** The members of imghash this package calls. The module ships a CommonJS `export =` API. */
+interface ImghashApi {
+	hash(file: string | Buffer, bits?: number | null, format?: string): Promise<string>;
+}
+
+let _imghash: ImghashApi | null = null;
 let _imghashLoadAttempted = false;
 
 /**
  * Attempt to load the imghash module. Returns null if unavailable.
  */
-async function loadImghash(): Promise<typeof import("imghash") | null> {
+async function loadImghash(): Promise<ImghashApi | null> {
 	if (_imghash) return _imghash;
 	if (_imghashLoadAttempted) return null;
 	_imghashLoadAttempted = true;
 	try {
-		_imghash = await import("imghash");
+		// Native ESM exposes the CommonJS API only as `default`; jiti also copies its
+		// members to the top level. Accept both, so pHash does not silently turn off
+		// when the host changes loaders.
+		const mod = (await import("imghash")) as unknown as { default?: ImghashApi } & Partial<ImghashApi>;
+		const api = mod.default ?? mod;
+		if (typeof api?.hash !== "function") return null;
+		_imghash = api as ImghashApi;
 		return _imghash;
 	} catch {
+		// imghash is optional: without the module pHash simply stays off, as it
+		// always has. Nothing to retry, the caller gets null.
 		return null;
 	}
 }

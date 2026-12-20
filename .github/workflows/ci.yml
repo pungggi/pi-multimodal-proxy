@@ -23,8 +23,14 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+      - run: npm run typecheck
       - name: Verify packed tarball
         run: |
           npm pack --dry-run 2>&1 | tee pack.log
-          ! grep -E '\b(__tests__/|coverage/|\.github/)' pack.log
+          # `! grep` cannot fail a `bash -e` step (errexit ignores inverted
+          # statuses), so the check is spelled out.
+          if grep -E '\b(__tests__/|coverage/|\.github/)' pack.log; then
+            echo "::error::test or CI files ended up in the tarball"
+            exit 1
+          fi
           grep -E 'extensions/vision-proxy\.ts' pack.log
