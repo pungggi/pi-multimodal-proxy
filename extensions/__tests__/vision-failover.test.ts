@@ -239,6 +239,17 @@ describe("vision-failover: retry budget", () => {
 		assert.equal(unauthorized.calls.length, 1, "401 is hard: no retry");
 	});
 
+	it("retries a provider error that names its status in the text", async () => {
+		const named = scripted("primary", [providerError("Request failed with status code 503")]);
+		await assert.rejects(completeWithFallback(named, null, {}, settings({ retryMax: 1 })));
+		assert.equal(named.calls.length, 2, "503 named in the text: one retry");
+
+		// A number at the start of a message is not a status: no retry, no failover delay.
+		const notAStatus = scripted("primary", [providerError("500 images could not be decoded")]);
+		await assert.rejects(completeWithFallback(notAStatus, null, {}, settings({ retryMax: 1 })), /could not be decoded/);
+		assert.equal(notAStatus.calls.length, 1);
+	});
+
 	it("gives the fallback its own retries, but only one round", async () => {
 		const primary = scripted("primary", [transientError()]);
 		const fallback = scripted("fb", [transientError("429 fallback throttled")]);
@@ -336,6 +347,64 @@ describe("vision-failover: cancellation", () => {
 		assert.equal(fallback.calls[0], options, "fallback saw the caller's options object");
 		assert.equal(fallback.calls[0]?.signal, options.signal);
 		assert.equal(fallback.calls[0]?.onPayload, onPayload);
+	});
+});
+
+describe("vision-failover: a failing fallback resolution or notification", () => {
+	it("reports the primary's error when resolving the fallback itself throws", async () => {
+		const primary = scripted("primary", [hardError()]);
+
+		await assert.rejects(
+			completeWithFallback(
+				primary,
+				async () => {
+					throw new Error("keyring locked");
+				},
+				{},
+				settings({ retryMax: 2 }),
+			),
+			/401 invalid api key/,
+		);
+		assert.equal(primary.calls.length, 1);
+	});
+
+	it("still cancels when resolving the fallback throws an AbortError", async () => {
+		const primary = scripted("primary", [hardError()]);
+
+		await assert.rejects(
+			completeWithFallback(
+				primary,
+				async () => {
+					throw abortError();
+				},
+				{},
+				settings(),
+			),
+			(err: Error) => err.name === "AbortError",
+		);
+	});
+
+	it("calls the fallback even when the notification callback throws", async () => {
+		const primary = scripted("primary", [hardError()]);
+		const fallback = scripted("fb", [ok("FALLBACK ANSWER")]);
+
+		const result = await completeWithFallback(primary, fallbackOf(primary, fallback), {}, {
+			...settings(),
+			onFallback: () => {
+				throw new Error("ui gone");
+			},
+		});
+
+		assert.equal(textOf(result), "FALLBACK ANSWER");
+	});
+
+	it("treats a non-finite retry budget as no retries", async () => {
+		const primary = scripted("primary", [ok("PRIMARY ANSWER")]);
+
+		const result = await completeWithFallback(primary, null, {}, settings({ retryMax: Number.NaN }));
+
+		assert.equal(textOf(result), "PRIMARY ANSWER");
+		assert.equal(primary.calls.length, 1);
 	});
 });
 
@@ -443,6 +512,12 @@ describe("vision-failover: errorFromResponse", () => {
 
 		assert.equal(statusOf(error), undefined);
 		assert.equal(error.message, "fetch failed");
+	});
+
+	it("attaches no status to a message that merely starts with a number", () => {
+		const error = errorFromResponse(providerError("500 images could not be decoded"));
+		assert.equal(statusOf(error), undefined);
+		assert.equal(error.message, "500 images could not be decoded");
 	});
 
 	it("falls back to a generic message when the response carries none", () => {

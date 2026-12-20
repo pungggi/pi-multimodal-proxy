@@ -2367,7 +2367,7 @@ export function hasConsent(
 // ── Vision-call retry & backoff (1.16.0) ───────────────────────────────────
 
 /** HTTP statuses worth retrying (rate limit + transient server/network). */
-const TRANSIENT_STATUSES = new Set([429, 500, 502, 503, 504]);
+const TRANSIENT_STATUSES = new Set([429, 500, 502, 503, 504, 529]);
 
 /** Statuses that retrying can never fix — fall through to the next model. */
 const NON_TRANSIENT_STATUSES = new Set([400, 401, 403, 404, 405, 413, 422]);
@@ -2378,7 +2378,7 @@ const NON_TRANSIENT_STATUSES = new Set([400, 401, 403, 404, 405, 413, 422]);
  * when the error carries one.
  */
 const TRANSIENT_MESSAGE_RE =
-	/\b(429|too many requests|rate[ _-]?limit|overloaded|econnreset|econnrefused|etimedout|econnaborted|enotfound|eai_again|epipe|enotfound|timeout|timed out|fetch failed|network error|socket hang up|internal server error|bad gateway|service unavailable|gateway timeout)\b/i;
+	/\b(429|too many requests|rate[ _-]?limit|overloaded|econnreset|econnrefused|etimedout|econnaborted|enotfound|eai_again|epipe|enotfound|timeout|timed out|fetch failed|network error|socket hang up|internal server error|bad gateway|service unavailable|gateway timeout)\b|\b(?:status(?: code)?|http)\D{0,8}5\d\d\b/i;
 
 /** Node/DOM abort signals — never retried, never failed over. */
 export function isAbortError(err: unknown): boolean {

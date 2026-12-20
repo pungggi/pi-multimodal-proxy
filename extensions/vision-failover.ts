@@ -71,7 +71,9 @@ export function errorFromResponse(response: AssistantMessage): Error {
 	// pi-ai prefixes provider errors with the HTTP status ("429: {…}"). Carry it
 	// so the status-code classification applies exactly as it does to thrown
 	// API errors, even when the body text has no recognizable keyword.
-	const status = /^(\d{3})\b/.exec(message)?.[1];
+	// The separator is part of the pattern: a message that merely starts with a
+	// number ("500 images could not be decoded") carries no status.
+	const status = /^(\d{3})(?::|\s+(?=[{"']))/.exec(message)?.[1];
 	if (status) error.status = Number(status);
 	return error;
 }
@@ -143,15 +145,27 @@ export async function completeWithFallback(
 			// would retry the same model forever.
 			if (fallbackTried || !resolveFallback) break;
 			fallbackTried = true;
-			const fallback = await resolveFallback();
-			// A cancel while the fallback was being resolved (registry, auth lookup)
-			// is still a cancel, whether or not a fallback came out of it.
+			// Resolving the fallback is a recovery step (registry, auth lookup). When it
+			// fails, the primary's error is still the one to report; only a cancel
+			// wins over it.
+			let fallback: VisionCandidate | null = null;
+			try {
+				fallback = await resolveFallback();
+			} catch (err) {
+				if (isAbortError(err) || options.signal?.aborted) throw createAbortError();
+			}
+			// A cancel while the fallback was being resolved is still a cancel,
+			// whether or not a fallback came out of it.
 			if (options.signal?.aborted) throw createAbortError();
 			if (!fallback) break;
 			candidate = fallback;
-			settings.onFallback?.(lastErr);
+			try {
+				settings.onFallback?.(lastErr);
+			} catch {
+				// A failed notification must not cost the fallback attempt.
+			}
 		}
-		const attempts = 1 + Math.max(0, settings.retryMax);
+		const attempts = 1 + (Number.isFinite(settings.retryMax) ? Math.max(0, Math.trunc(settings.retryMax)) : 0);
 		for (let attempt = 0; attempt < attempts; attempt++) {
 			let failure: unknown;
 			try {

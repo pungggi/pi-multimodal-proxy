@@ -15,7 +15,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - **Perceptual hashing works under a native ESM loader**. `imghash` ships a CommonJS `export =` API that plain Node ESM exposes only as `default`, so `computePHash` found no `hash` outside jiti and silently returned null. The loader accepts both shapes now, and the test no longer tolerates a null hash.
-- **The npm package no longer ships its test files**. `files` excludes `extensions/__tests__` (eight files, about 265 kB that 1.27.1 still shipped). The CI step meant to catch this could not fail: `bash -e` does not exit for a command whose status is inverted with `!`. It uses an explicit `if grep … then exit 1` now.
+- **The npm package no longer ships its test files**. `files` excludes `extensions/__tests__` (eight files, about 265 kB that 1.27.1 still shipped). The CI step meant to catch this could not fail: `bash -e` does not exit for a command whose status is inverted with `!`. It uses an explicit `if grep … then exit 1` now, and its `.github/` arm works: a `\b` in front of the alternatives can never match a path that starts with a dot.
+- **Fallback resolution and notification can no longer hide the real error**. When looking up the fallback model (registry, auth) throws, the primary's provider error is still the one reported; only a cancel wins over it. A failing switch notification no longer costs the fallback attempt, and a non-finite retry budget counts as no retries.
+- **Provider errors are classified more carefully**. A number at the start of a provider message is only read as an HTTP status when a separator follows, so `500 images could not be decoded` is no longer retried as a server error. HTTP 529 counts as transient, and a status named in the text (`status code 503`, `HTTP 502`) is retried.
+- **An errored response is a failure even when it carries partial text**. Before, a message with `stopReason: "error"` and a text fragment went out as the description. It is retried and failed over like any other provider failure now.
+- **Six more tests** pin these cases (701 in total).
 
 ## [1.27.1] - 2026-12-20
 
