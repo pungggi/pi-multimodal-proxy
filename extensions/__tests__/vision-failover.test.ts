@@ -306,6 +306,24 @@ describe("vision-failover: cancellation", () => {
 		assert.equal(fallback.calls.length, 0);
 	});
 
+	it("cancels when the signal aborts while the fallback is being resolved, even if there is none", async () => {
+		const controller = new AbortController();
+		const primary = scripted("primary", [hardError()]);
+
+		await assert.rejects(
+			completeWithFallback(
+				primary,
+				async () => {
+					controller.abort(); // the user cancels during the fallback's auth lookup
+					return null;
+				},
+				{ signal: controller.signal },
+				settings(),
+			),
+			(err: Error) => err.name === "AbortError",
+		);
+	});
+
 	it("hands the very same options, signal included, to the primary and the fallback", async () => {
 		const primary = scripted("primary", [quotaWall()]);
 		const fallback = scripted("fb", [ok("FALLBACK ANSWER")]);

@@ -390,9 +390,16 @@ const DEFAULT_TOOL_CACHE_SIZE = 50;
  * text, so cache hits can return the same schema-shaped structuredContent as
  * fresh calls (PR #34 review).
  */
+/**
+ * A cached analysis. Besides the two renderings of the answer it keeps the
+ * model that produced it: the answer may have come from the fallback model,
+ * and cache-hit telemetry must not attribute it to the primary.
+ */
 interface AnalyzeImageCacheValue {
 	fence: string;
 	raw: string;
+	provider: string;
+	modelId: string;
 }
 
 interface SessionState {
@@ -2379,14 +2386,14 @@ async function handleAnalyzeImage(
 			cropApplied: false,
 			question: sanitizeForLog(question),
 			reason: reason ? sanitizeForLog(reason) : undefined,
-			model: `${visionProvider}/${visionModelId}`,
+			model: `${cached.provider}/${cached.modelId}`,
 			latencyMs: 0,
 			cacheHit: true,
 			groundingFormat,
 		});
 		return {
 			text: cached.fence,
-			structured: { ok: true, text: cached.raw, cached: true, groundingFormat },
+			structured: { ok: true, text: cached.raw, cached: true, groundingFormat, provider: cached.provider, model: cached.modelId },
 		};
 	}
 
@@ -2486,7 +2493,7 @@ async function handleAnalyzeImage(
 	}
 
 		// Cache the result (fence for the model + raw text for structured output)
-		_toolCache.set(cacheKey, { fence: result, raw: text });
+		_toolCache.set(cacheKey, { fence: result, raw: text, provider: usedProvider, modelId: usedModelId });
 
 		// Log telemetry
 		pi.appendEntry(CUSTOM_TYPE_TOOL_CALL, {

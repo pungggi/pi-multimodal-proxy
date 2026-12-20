@@ -144,6 +144,9 @@ export async function completeWithFallback(
 			if (fallbackTried || !resolveFallback) break;
 			fallbackTried = true;
 			const fallback = await resolveFallback();
+			// A cancel while the fallback was being resolved (registry, auth lookup)
+			// is still a cancel, whether or not a fallback came out of it.
+			if (options.signal?.aborted) throw createAbortError();
 			if (!fallback) break;
 			candidate = fallback;
 			settings.onFallback?.(lastErr);
