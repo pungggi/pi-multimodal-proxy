@@ -4,13 +4,20 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [1.27.1] - 2026-12-20
+## [1.27.2] - 2026-12-21
 
 ### Added
 
 - **`npm run typecheck` gates CI and the release workflow**. `tsc` runs strict with isolated modules over the shipped sources (`extensions/*.ts`; the tests are not part of the gate yet). The host types are pinned to Pi 1.10.0 through `@earendil-works/pi-ai` and `@earendil-works/pi-coding-agent` as devDependencies, so the check sees the host that is actually in use instead of the peers frozen in the lockfile.
   - **34 existing type errors resolved**. Almost all were typing-only: narrowing lost in closures, outdated annotations (`CropEntry`, the worker message), a `Buffer` where a `BlobPart` is required, and `details` / `structuredContent` / `usage` aligned with Pi's `AgentToolResult`. Three small side effects: tool error results now carry `details: undefined`, which is how they serialize anyway; the JPEG quality is rounded and clamped to 1..100 before it reaches ImageScript; and the recall hint that `context_with_system` appends is a complete system message now, with a timestamp like every other message.
   - **Why a gate at all**: `tsc` reports the argument shift behind issue #49 at all five call sites. The package had no typecheck before.
+
+### Fixed
+
+- **Perceptual hashing works under a native ESM loader**. `imghash` ships a CommonJS `export =` API that plain Node ESM exposes only as `default`, so `computePHash` found no `hash` outside jiti and silently returned null. The loader accepts both shapes now, and the test no longer tolerates a null hash.
+- **The npm package no longer ships its test files**. `files` excludes `extensions/__tests__` (eight files, about 265 kB that 1.27.1 still shipped). The CI step meant to catch this could not fail: `bash -e` does not exit for a command whose status is inverted with `!`. It uses an explicit `if grep … then exit 1` now.
+
+## [1.27.1] - 2026-12-20
 
 ### Fixed
 
@@ -21,8 +28,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - **Cache hits name the model that answered**: a repeated `analyze_image` call served from the session cache reports the fallback model in its telemetry and structured result when the fallback produced the cached answer.
   - **Video and audio keep their behaviour**: the media path retries transient errors on the video model and does not fail over. The file is sent as native video/audio bytes that only a video-capable model accepts, while the fallback slot holds a vision model.
 - **The retry and failover rules live in `extensions/vision-failover.ts`**, apart from the extension host, so tests can load them without Pi. The consent gate, the model registry and the API-key lookup stay in `vision-proxy.ts` unchanged. 31 new tests cover both failure paths, the retry budget, cancellation and the four fallback gates (695 in total).
-- **Perceptual hashing works under a native ESM loader**. `imghash` ships a CommonJS `export =` API that plain Node ESM exposes only as `default`, so `computePHash` found no `hash` outside jiti and silently returned null. The loader accepts both shapes now, and the test no longer tolerates a null hash.
-- **The npm package no longer ships its test files**. `files` excludes `extensions/__tests__` (seven files, about 250 kB in 1.27.0). The CI step meant to catch this could not fail: `bash -e` does not exit for a command whose status is inverted with `!`. It uses an explicit `if grep … then exit 1` now.
 
 ## [1.27.0] - 2026-12-20
 
