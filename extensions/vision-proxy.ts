@@ -98,21 +98,14 @@ async function completeCompat<TApi extends Api>(ctx: ExtensionContext, model: Mo
 
 // ── Vision-call retry & fallback (1.16.0, borrowed from atlas-vision-mcp) ───
 
-/** Options completeVision passes through to the provider call. */
-interface VisionCallOptions {
-	signal?: AbortSignal;
-	onPayload?: ProviderStreamOptions["onPayload"];
-}
-
 /**
- * A fully-resolved vision-model candidate: the provider/modelId pair (for
- * fallback-vs-primary comparison), and a bound call carrying auth. Keeping
- * the call as a closure sidesteps Model<Api> generic variance entirely.
+ * A fully-resolved vision-model candidate that also carries its request: the
+ * fallback is bound to the same request (prompt, media, context), so the
+ * request travels with the candidate instead of as a separate argument.
+ * Issue #49: as a separate argument it was passed in the wrong position.
  */
-interface VisionCandidate {
-	provider: string;
-	modelId: string;
-	complete: (options: VisionCallOptions) => Promise<AssistantMessage>;
+interface BoundVisionCandidate extends VisionCandidate {
+	request: Context;
 }
 
 /** Err formatted for a user-facing notice. */
@@ -129,10 +122,11 @@ function visionCandidate(
 	apiKey: string,
 	headers: ProviderHeaders,
 	request: Context,
-): VisionCandidate {
+): BoundVisionCandidate {
 	return {
 		provider,
 		modelId,
+		request,
 		complete: (options) => completeCompat(ctx, model, request, { ...options, apiKey, headers }),
 	};
 }
@@ -145,9 +139,14 @@ function visionCandidate(
  * - user aborts are never retried and never failed over;
  * - after the primary exhausts its attempts (or fails hard, e.g. 401), the
  *   call re-runs once with the configured fallback model — when it resolves
- *   in the registry, supports the required input kind, has an API key, and
- *   its provider has data-egress consent. A consent-less fallback is skipped
- *   silently so failure handling can never bypass the consent gate.
+ *   in the registry, supports image input, has an API key, and its provider
+ *   has data-egress consent. A consent-less fallback is skipped silently so
+ *   failure handling can never bypass the consent gate;
+ * - a failure pi-ai resolves instead of throws (stopReason "error", e.g. an
+ *   HTTP 429 quota wall) takes the same path as a thrown one (issue #49).
+ *
+ * The retry and failover rules live in vision-failover.ts; this wrapper adds
+ * the host parts (consent, model registry, auth, notification).
  *
  * Returns the winning response plus the provider/modelId that actually
  * answered (usedFallback tells which candidate that was), so telemetry and
@@ -157,74 +156,40 @@ async function completeVision(
 	ctx: ExtensionContext,
 	config: VisionConfig,
 	entries: readonly SessionEntry[],
-	primary: VisionCandidate,
-	request: Context,
+	primary: BoundVisionCandidate,
 	options: VisionCallOptions,
-	fallbackInput: "image" | "video",
 	label: string,
-): Promise<{ response: AssistantMessage; usedFallback: boolean; usedProvider: string; usedModelId: string }> {
-	const resolveFallback = async (): Promise<VisionCandidate | null> => {
-		if (!config.fallbackProvider || !config.fallbackModelId) return null;
-		if (primary.provider === config.fallbackProvider && primary.modelId === config.fallbackModelId) return null;
-		// Consent gate: failure handling must never bypass data-egress consent.
-		if (!hasConsent(entries, config.fallbackProvider, config.allowedProviders, config.deniedProviders)) return null;
-		const fb = ctx.modelRegistry.find(config.fallbackProvider, config.fallbackModelId);
-		if (!fb || !fb.input.includes(fallbackInput)) return null;
-		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(fb);
-		if (!auth.ok || !auth.apiKey) return null;
-		const provider = config.fallbackProvider;
-		const modelId = config.fallbackModelId;
-		const apiKey = auth.apiKey;
-		const headers = auth.headers;
-		return {
-			provider,
-			modelId,
-			complete: (opts) => completeCompat(ctx, fb, request, { ...opts, apiKey, headers }),
-		};
-	};
-
-	let lastErr: unknown;
-	let fallbackTried = false;
-	for (let candIdx = 0; ; candIdx++) {
-		let candidate: VisionCandidate | null;
-		if (candIdx === 0) {
-			candidate = primary;
-		} else if (fallbackTried) {
-			// The fallback gets exactly one round — re-resolving it after failure
-			// would retry the same model forever (review: infinite loop).
-			candidate = null;
-		} else {
-			fallbackTried = true;
-			candidate = await resolveFallback();
-		}
-		if (!candidate) break;
-		if (candIdx > 0) {
-			ctx.ui.notify(
-				`[multimodal-proxy] ${label}: primary model failed (${errorForNotice(lastErr)}) — switching to fallback ${config.fallbackProvider}/${config.fallbackModelId}`,
-				"warning",
-			);
-		}
-		const attempts = 1 + Math.max(0, config.retryMax);
-		for (let attempt = 0; attempt < attempts; attempt++) {
-			try {
-				const response = await candidate.complete(options);
-				return { response, usedFallback: candIdx > 0, usedProvider: candidate.provider, usedModelId: candidate.modelId };
-			} catch (err) {
-				lastErr = err;
-				if (isAbortError(err)) throw err;
-				// A cancel racing a provider failure must still surface as cancellation —
-				// not as the last transient error (review: error misclassification).
-				if (options.signal?.aborted) throw createAbortError();
-				if (!isTransientVisionError(err)) break; // hard error → try the next candidate
-				if (attempt + 1 < attempts) {
-					const slept = await sleepWithAbort(retryDelayMs(attempt), options.signal);
-					// Abort during the backoff sleep → cancel, not the transient error.
-					if (!slept) throw createAbortError();
-				}
+	{ fallback = true }: { fallback?: boolean } = {},
+): Promise<VisionResult> {
+	const resolveFallback = fallback
+		? async (): Promise<VisionCandidate | null> => {
+				const choice = pickFallbackModel(
+					config,
+					primary,
+					(provider) => hasConsent(entries, provider, config.allowedProviders, config.deniedProviders),
+					(provider, modelId) => ctx.modelRegistry.find(provider, modelId),
+				);
+				if (!choice) return null;
+				const auth = await ctx.modelRegistry.getApiKeyAndHeaders(choice.model);
+				if (!auth.ok || !auth.apiKey) return null;
+				const { apiKey, headers } = auth;
+				return {
+					provider: choice.provider,
+					modelId: choice.modelId,
+					// The fallback answers the primary's request: same prompt, media and context.
+					complete: (opts) => completeCompat(ctx, choice.model, primary.request, { ...opts, apiKey, headers }),
+				};
 			}
-		}
-	}
-	throw lastErr instanceof Error ? lastErr : new Error(errorForNotice(lastErr));
+		: null;
+
+	return completeWithFallback(primary, resolveFallback, options, {
+		retryMax: config.retryMax,
+		onFallback: (err) =>
+			ctx.ui.notify(
+				`[multimodal-proxy] ${label}: primary model failed (${errorForNotice(err)}) — switching to fallback ${config.fallbackProvider}/${config.fallbackModelId}`,
+				"warning",
+			),
+	});
 }
 
 import type {
@@ -378,12 +343,7 @@ import {
 	RECALL_HINT,
 	UNTRUSTED_MEDIA_WARNING,
 	DEFAULT_VIDEO_SYSTEM_PROMPT,
-	createAbortError,
 	downscaleForUpload,
-	isAbortError,
-	isTransientVisionError,
-	retryDelayMs,
-	sleepWithAbort,
 	applyScheduleOverrides,
 	describeScheduleState,
 	getPersistentConfigPath,
@@ -404,6 +364,13 @@ import {
 	GENERATE_IMAGE_TOOL,
 	type CropEntryArg,
 } from "./tool-schema.js";
+import {
+	completeWithFallback,
+	pickFallbackModel,
+	type VisionCallOptions,
+	type VisionCandidate,
+	type VisionResult,
+} from "./vision-failover.js";
 
 /** Maximum analyze_image tool calls per agent turn. Prevents cost runaway. */
 const MAX_TOOL_CALLS_PER_TURN = 10;
@@ -423,9 +390,16 @@ const DEFAULT_TOOL_CACHE_SIZE = 50;
  * text, so cache hits can return the same schema-shaped structuredContent as
  * fresh calls (PR #34 review).
  */
+/**
+ * A cached analysis. Besides the two renderings of the answer it keeps the
+ * model that produced it: the answer may have come from the fallback model,
+ * and cache-hit telemetry must not attribute it to the primary.
+ */
 interface AnalyzeImageCacheValue {
 	fence: string;
 	raw: string;
+	provider: string;
+	modelId: string;
 }
 
 interface SessionState {
@@ -1307,7 +1281,6 @@ async function analyzeImages(
 					],
 				}),
 				{ signal: ctx.signal },
-				"image",
 				`image ${i + 1}`,
 			);
 			if (response.stopReason === "aborted") {
@@ -1437,8 +1410,12 @@ async function analyzeVideo(
 				],
 			}),
 			{ signal: ctx.signal, onPayload: fixVideoAudioPayload },
-			"video",
 			`media "${filename}"`,
+			// No fallback model on the media path: the file goes out as native
+			// video/audio bytes that only a video-capable model accepts, while the
+			// fallback slot holds a vision model. Transient errors are still retried
+			// on the video model itself.
+			{ fallback: false },
 		);
 
 		if (response.stopReason === "aborted") {
@@ -2409,14 +2386,14 @@ async function handleAnalyzeImage(
 			cropApplied: false,
 			question: sanitizeForLog(question),
 			reason: reason ? sanitizeForLog(reason) : undefined,
-			model: `${visionProvider}/${visionModelId}`,
+			model: `${cached.provider}/${cached.modelId}`,
 			latencyMs: 0,
 			cacheHit: true,
 			groundingFormat,
 		});
 		return {
 			text: cached.fence,
-			structured: { ok: true, text: cached.raw, cached: true, groundingFormat },
+			structured: { ok: true, text: cached.raw, cached: true, groundingFormat, provider: cached.provider, model: cached.modelId },
 		};
 	}
 
@@ -2477,7 +2454,6 @@ async function handleAnalyzeImage(
 				],
 			}),
 			{ signal: ctx.signal },
-			"image",
 			"analyze_image tool",
 		);
 
@@ -2517,7 +2493,7 @@ async function handleAnalyzeImage(
 	}
 
 		// Cache the result (fence for the model + raw text for structured output)
-		_toolCache.set(cacheKey, { fence: result, raw: text });
+		_toolCache.set(cacheKey, { fence: result, raw: text, provider: usedProvider, modelId: usedModelId });
 
 		// Log telemetry
 		pi.appendEntry(CUSTOM_TYPE_TOOL_CALL, {
@@ -3607,7 +3583,6 @@ export default function (pi: ExtensionAPI) {
 									messages: [{ role: "user", content: contentParts, timestamp: Date.now() }],
 								}),
 								{ signal: ctx.signal },
-								"image",
 								"joint description",
 							);
 
@@ -5347,7 +5322,6 @@ Use "*" or "all" to grant consent for all providers globally.`,
 							messages: [{ role: "user", content: contentParts, timestamp: Date.now() }],
 						}),
 						{ signal: ctx.signal },
-						"image",
 						"describe command",
 					);
 

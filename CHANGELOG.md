@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- **The fallback vision model now takes over when the primary fails (issue #49)**. It had never been used since it shipped in 1.16.0: `completeVision()` declared one parameter more than its five call sites passed, so every call arrived with its arguments shifted by one. The failover gate compared the fallback's input modalities against a label string and never let a fallback through.
+  - **Provider errors count as failures**: pi-ai does not throw for HTTP 429/5xx or network errors. It resolves a message with `stopReason: "error"`, which `analyze_image` reported as `vision model returned an empty response`, with no retry and no failover. These failures now take the path of thrown ones: retry with backoff, then the fallback model.
+  - **The provider's message when everything fails**: if no fallback is configured or the fallback fails too, the error carries the provider's text, e.g. `vision model call failed: 429 …`, instead of the empty-response message.
+  - **Cancellation reaches the provider again**: the same argument shift dropped the abort signal from every vision call. Cancelling an image analysis now aborts the call instead of returning an answer afterwards, also while the fallback model is being resolved.
+  - **Cache hits name the model that answered**: a repeated `analyze_image` call served from the session cache reports the fallback model in its telemetry and structured result when the fallback produced the cached answer.
+  - **Video and audio keep their behaviour**: the media path retries transient errors on the video model and does not fail over. The file is sent as native video/audio bytes that only a video-capable model accepts, while the fallback slot holds a vision model.
+- **The retry and failover rules live in `extensions/vision-failover.ts`**, apart from the extension host, so tests can load them without Pi. The consent gate, the model registry and the API-key lookup stay in `vision-proxy.ts` unchanged. 31 new tests cover both failure paths, the retry budget, cancellation and the four fallback gates (695 in total).
+
 ## [1.27.0] - 2026-12-20
 
 ### Changed
