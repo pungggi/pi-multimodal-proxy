@@ -4236,6 +4236,8 @@ async function loadImghash(): Promise<ImghashApi | null> {
 		_imghash = api as ImghashApi;
 		return _imghash;
 	} catch {
+		// imghash is optional: without the module pHash simply stays off, as it
+		// always has. Nothing to retry, the caller gets null.
 		return null;
 	}
 }

@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - **`npm run typecheck` gates CI and the release workflow**. `tsc` runs strict with isolated modules over the shipped sources (`extensions/*.ts`; the tests are not part of the gate yet). The host types are pinned to Pi 1.10.0 through `@earendil-works/pi-ai` and `@earendil-works/pi-coding-agent` as devDependencies, so the check sees the host that is actually in use instead of the peers frozen in the lockfile.
-  - **34 existing type errors resolved**. Almost all were typing-only: narrowing lost in closures, outdated annotations (`CropEntry`, the worker message), a `Buffer` where a `BlobPart` is required, and `details` / `structuredContent` / `usage` aligned with Pi's `AgentToolResult`. Two small side effects: tool error results now carry `details: undefined`, which is how they serialize anyway, and the JPEG quality is rounded and clamped to 1..100 before it reaches ImageScript.
+  - **34 existing type errors resolved**. Almost all were typing-only: narrowing lost in closures, outdated annotations (`CropEntry`, the worker message), a `Buffer` where a `BlobPart` is required, and `details` / `structuredContent` / `usage` aligned with Pi's `AgentToolResult`. Three small side effects: tool error results now carry `details: undefined`, which is how they serialize anyway; the JPEG quality is rounded and clamped to 1..100 before it reaches ImageScript; and the recall hint that `context_with_system` appends is a complete system message now, with a timestamp like every other message.
   - **Why a gate at all**: `tsc` reports the argument shift behind issue #49 at all five call sites. The package had no typecheck before.
 
 ### Fixed

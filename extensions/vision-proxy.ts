@@ -3934,11 +3934,11 @@ export default function (pi: ExtensionAPI) {
 		// Only advertise recall once media has actually been described this session.
 		const descriptions = findDescriptions(entries);
 		if (descriptions.size === 0 && findVideoDescriptions(entries).size === 0) return;
-		const messages = event.messages as Array<{ role: string; content?: unknown }>;
 		const hint = `[vision-proxy] ${RECALL_HINT}`;
-		const last = messages[messages.length - 1];
+		const last = event.messages[event.messages.length - 1];
 		if (last?.role === "system" && last.content === hint) return; // already present
-		return { messages: [...messages, { role: "system", content: hint }] } as ContextEventResult;
+		// A complete SystemMessage, as Pi types it: every message carries a timestamp.
+		return { messages: [...event.messages, { role: "system", content: hint, timestamp: Date.now() }] };
 	});
 
 	// ── /multimodal-proxy command ─────────────────────────────────────────
