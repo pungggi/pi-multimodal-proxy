@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - **Video and audio keep their behaviour**: the media path retries transient errors on the video model and does not fail over. The file is sent as native video/audio bytes that only a video-capable model accepts, while the fallback slot holds a vision model.
 - **The retry and failover rules live in `extensions/vision-failover.ts`**, apart from the extension host, so tests can load them without Pi. The consent gate, the model registry and the API-key lookup stay in `vision-proxy.ts` unchanged. 31 new tests cover both failure paths, the retry budget, cancellation and the four fallback gates (695 in total).
 - **Perceptual hashing works under a native ESM loader**. `imghash` ships a CommonJS `export =` API that plain Node ESM exposes only as `default`, so `computePHash` found no `hash` outside jiti and silently returned null. The loader accepts both shapes now, and the test no longer tolerates a null hash.
+- **The npm package no longer ships its test files**. `files` excludes `extensions/__tests__` (seven files, about 250 kB in 1.27.0). The CI step meant to catch this could not fail: `bash -e` does not exit for a command whose status is inverted with `!`. It uses an explicit `if grep … then exit 1` now.
 
 ## [1.27.0] - 2026-12-20
 

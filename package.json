@@ -39,6 +39,7 @@
   },
   "files": [
     "extensions",
+    "!extensions/__tests__",
     "docs",
     "README.md",
     "CHANGELOG.md",
