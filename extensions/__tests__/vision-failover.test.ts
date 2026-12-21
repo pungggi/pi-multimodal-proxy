@@ -11,7 +11,9 @@ import { describe, it } from "node:test";
 import {
 	completeWithFallback,
 	errorFromResponse,
+	isRefusal,
 	pickFallbackModel,
+	withLeadingStatus,
 	type FailoverSettings,
 	type VisionCallOptions,
 	type VisionCandidate,
@@ -239,6 +241,17 @@ describe("vision-failover: retry budget", () => {
 		assert.equal(unauthorized.calls.length, 1, "401 is hard: no retry");
 	});
 
+	it("retries a provider error that names its status in the text", async () => {
+		const named = scripted("primary", [providerError("Request failed with status code 503")]);
+		await assert.rejects(completeWithFallback(named, null, {}, settings({ retryMax: 1 })));
+		assert.equal(named.calls.length, 2, "503 named in the text: one retry");
+
+		// A number at the start of a message is not a status: no retry, no failover delay.
+		const notAStatus = scripted("primary", [providerError("500 images could not be decoded")]);
+		await assert.rejects(completeWithFallback(notAStatus, null, {}, settings({ retryMax: 1 })), /could not be decoded/);
+		assert.equal(notAStatus.calls.length, 1);
+	});
+
 	it("gives the fallback its own retries, but only one round", async () => {
 		const primary = scripted("primary", [transientError()]);
 		const fallback = scripted("fb", [transientError("429 fallback throttled")]);
@@ -339,6 +352,64 @@ describe("vision-failover: cancellation", () => {
 	});
 });
 
+describe("vision-failover: a failing fallback resolution or notification", () => {
+	it("reports the primary's error when resolving the fallback itself throws", async () => {
+		const primary = scripted("primary", [hardError()]);
+
+		await assert.rejects(
+			completeWithFallback(
+				primary,
+				async () => {
+					throw new Error("keyring locked");
+				},
+				{},
+				settings({ retryMax: 2 }),
+			),
+			/401 invalid api key/,
+		);
+		assert.equal(primary.calls.length, 1);
+	});
+
+	it("still cancels when resolving the fallback throws an AbortError", async () => {
+		const primary = scripted("primary", [hardError()]);
+
+		await assert.rejects(
+			completeWithFallback(
+				primary,
+				async () => {
+					throw abortError();
+				},
+				{},
+				settings(),
+			),
+			(err: Error) => err.name === "AbortError",
+		);
+	});
+
+	it("calls the fallback even when the notification callback throws", async () => {
+		const primary = scripted("primary", [hardError()]);
+		const fallback = scripted("fb", [ok("FALLBACK ANSWER")]);
+
+		const result = await completeWithFallback(primary, fallbackOf(primary, fallback), {}, {
+			...settings(),
+			onFallback: () => {
+				throw new Error("ui gone");
+			},
+		});
+
+		assert.equal(textOf(result), "FALLBACK ANSWER");
+	});
+
+	it("treats a non-finite retry budget as no retries", async () => {
+		const primary = scripted("primary", [ok("PRIMARY ANSWER")]);
+
+		const result = await completeWithFallback(primary, null, {}, settings({ retryMax: Number.NaN }));
+
+		assert.equal(textOf(result), "PRIMARY ANSWER");
+		assert.equal(primary.calls.length, 1);
+	});
+});
+
 describe("vision-failover: fallback notification", () => {
 	it("reports the primary's failure once, before the fallback runs", async () => {
 		const order: string[] = [];
@@ -371,6 +442,106 @@ describe("vision-failover: fallback notification", () => {
 		});
 
 		assert.equal(notices, 0);
+	});
+});
+
+describe("vision-failover: a refusal is an answer", () => {
+	for (const wording of [
+		"Provider finish_reason: content_filter",
+		"The model refused to complete the request",
+		"Provider stopped with: sensitive",
+		"Provider stopped with: content_filtered",
+		"Provider stopped with: guardrail_intervened",
+		"Provider stopped with: SAFETY",
+		"Provider stopped with: IMAGE_SAFETY",
+		"Provider stopped with: BLOCKLIST",
+		"Google prompt blocked: OTHER",
+	]) {
+		it(`does not retry or fail over on: ${wording}`, async () => {
+			const primary = scripted("primary", [providerError(wording)]);
+			const fallback = scripted("fb", [ok("FALLBACK ANSWER")]);
+			let notices = 0;
+
+			await assert.rejects(
+				completeWithFallback(primary, fallbackOf(primary, fallback), {}, {
+					...settings({ retryMax: 2 }),
+					onFallback: () => {
+						notices++;
+					},
+				}),
+				(err: Error) => err.message === wording,
+			);
+			assert.equal(primary.calls.length, 1);
+			assert.equal(fallback.calls.length, 0);
+			assert.equal(notices, 0);
+		});
+	}
+
+	it("the same when the refusal arrives as a thrown error", async () => {
+		const primary = scripted("primary", [new Error("Google prompt blocked: OTHER")]);
+		const fallback = scripted("fb", [ok("FALLBACK ANSWER")]);
+
+		await assert.rejects(completeWithFallback(primary, fallbackOf(primary, fallback), {}, settings({ retryMax: 2 })), /prompt blocked/);
+		assert.equal(fallback.calls.length, 0);
+	});
+
+	it("a provider failure that merely mentions a filter or safety is not a refusal", async () => {
+		for (const message of [
+			"503: The safety checker is temporarily unavailable",
+			'429 {"error":"content_filter_service_busy"}',
+			"429: The model refused to complete the request",
+		]) {
+			const primary = scripted("primary", [providerError(message), providerError(message)]);
+
+			await assert.rejects(completeWithFallback(primary, null, {}, settings({ retryMax: 1 })), (err: Error) => err.message === message);
+			assert.equal(primary.calls.length, 2, message);
+		}
+	});
+
+	it("a value that is not an Error is never a refusal", () => {
+		assert.equal(isRefusal("content_filter"), false);
+		assert.equal(isRefusal(null), false);
+	});
+});
+
+describe("vision-failover: thrown and resolved failures are classified alike", () => {
+	it("retries a thrown error whose message starts with a status, like the resolved one", async () => {
+		const thrown = scripted("primary", [new Error("503: upstream capacity full")]);
+		await assert.rejects(completeWithFallback(thrown, null, {}, settings({ retryMax: 1 })));
+		assert.equal(thrown.calls.length, 2);
+
+		const resolved = scripted("primary", [providerError("503: upstream capacity full")]);
+		await assert.rejects(completeWithFallback(resolved, null, {}, settings({ retryMax: 1 })));
+		assert.equal(resolved.calls.length, 2);
+	});
+
+	it("leaves an error untouched that has a status of its own or no leading one", () => {
+		const ownStatus = Object.assign(new Error("401: bad key"), { status: 401 });
+		const ownStatusCode = Object.assign(new Error("401: bad key"), { statusCode: 401 });
+		const noNumber = new Error("fetch failed");
+		const notAStatus = new Error("500 images could not be decoded");
+		assert.equal(withLeadingStatus(ownStatus), ownStatus);
+		assert.equal(withLeadingStatus(ownStatusCode), ownStatusCode);
+		assert.equal(withLeadingStatus(noNumber), noNumber);
+		assert.equal(withLeadingStatus(notAStatus), notAStatus);
+		assert.equal(withLeadingStatus("provider exploded"), "provider exploded");
+	});
+
+	it("tags an error whose own status is not a number the classification can read", () => {
+		for (const own of [undefined, null, "503"]) {
+			const tagged = withLeadingStatus(Object.assign(new Error("503: x"), { status: own })) as Error & { status?: number };
+			assert.equal(statusOf(tagged), 503);
+		}
+	});
+
+	it("tags a wrapped error with the status and keeps name, cause and extra properties", () => {
+		const original = Object.assign(new Error('429: {"type":"rate_limit_error"}'), { code: "rate_limit" });
+		const tagged = withLeadingStatus(original) as Error & { status?: number; code?: string; cause?: unknown };
+
+		assert.equal(statusOf(tagged), 429);
+		assert.equal(tagged.name, "Error");
+		assert.equal(tagged.code, "rate_limit");
+		assert.equal(tagged.cause, original);
 	});
 });
 
@@ -443,6 +614,12 @@ describe("vision-failover: errorFromResponse", () => {
 
 		assert.equal(statusOf(error), undefined);
 		assert.equal(error.message, "fetch failed");
+	});
+
+	it("attaches no status to a message that merely starts with a number", () => {
+		const error = errorFromResponse(providerError("500 images could not be decoded"));
+		assert.equal(statusOf(error), undefined);
+		assert.equal(error.message, "500 images could not be decoded");
 	});
 
 	it("falls back to a generic message when the response carries none", () => {

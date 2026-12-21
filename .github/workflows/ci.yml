@@ -26,11 +26,19 @@ jobs:
       - run: npm run typecheck
       - name: Verify packed tarball
         run: |
+          set -o pipefail
           npm pack --dry-run 2>&1 | tee pack.log
           # `! grep` cannot fail a `bash -e` step (errexit ignores inverted
-          # statuses), so the check is spelled out.
-          if grep -E '\b(__tests__/|coverage/|\.github/)' pack.log; then
+          # statuses), so the check is spelled out. No `\b` in front of the
+          # alternatives: there is no word boundary before `.github/`.
+          if grep -E '(__tests__/|coverage/|\.github/)' pack.log; then
             echo "::error::test or CI files ended up in the tarball"
             exit 1
           fi
-          grep -E 'extensions/vision-proxy\.ts' pack.log
+          # One check per runtime module: vision-proxy.ts imports the other.
+          for f in extensions/vision-proxy.ts extensions/vision-failover.ts; do
+            if ! grep -F "$f" pack.log; then
+              echo "::error::$f missing from the tarball"
+              exit 1
+            fi
+          done

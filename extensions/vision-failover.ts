@@ -59,6 +59,32 @@ export interface FailoverSettings {
 	delayMs?: (attempt: number) => number;
 }
 
+/** pi-ai puts the HTTP status in front of its provider messages ("429: {…}", older builds "429 {…}"). */
+const LEADING_STATUS = /^(\d{3})(?::|\s+(?=[{"']))/;
+
+/**
+ * Carry the leading HTTP status of an error message on the error itself, so the
+ * status-code classification applies the same way to a thrown error and to one
+ * pi-ai resolved. Only an error without a usable status of its own is wrapped,
+ * and only when a separator follows the digits: a message that merely starts
+ * with a number ("500 images could not be decoded") carries no status.
+ */
+export function withLeadingStatus(err: unknown): unknown {
+	if (!(err instanceof Error)) return err;
+	const status = LEADING_STATUS.exec(err.message)?.[1];
+	if (!status) return err;
+	// Only a finite number counts as the error's own status: undefined, null or
+	// a string is what the classification ignores, so it must not block the tag.
+	const { status: own, statusCode } = err as Error & { status?: unknown; statusCode?: unknown };
+	if ([own, statusCode].some((value) => typeof value === "number" && Number.isFinite(value))) return err;
+	const tagged = new Error(err.message, { cause: err }) as Error & { status?: number };
+	Object.assign(tagged, err); // keep the provider's extra properties (code, response, …)
+	tagged.name = err.name;
+	tagged.stack = err.stack;
+	tagged.status = Number(status);
+	return tagged;
+}
+
 /**
  * The failure behind a response pi-ai resolved instead of thrown. pi-ai does
  * not throw for HTTP 429/5xx or network errors: it ends the stream with an
@@ -66,14 +92,23 @@ export interface FailoverSettings {
  * the provider's text. Read as an answer, that is an empty response.
  */
 export function errorFromResponse(response: AssistantMessage): Error {
-	const message = response.errorMessage || "vision model stopped with an error";
-	const error = new Error(message) as Error & { status?: number };
-	// pi-ai prefixes provider errors with the HTTP status ("429: {…}"). Carry it
-	// so the status-code classification applies exactly as it does to thrown
-	// API errors, even when the body text has no recognizable keyword.
-	const status = /^(\d{3})\b/.exec(message)?.[1];
-	if (status) error.status = Number(status);
-	return error;
+	return withLeadingStatus(new Error(response.errorMessage || "vision model stopped with an error")) as Error;
+}
+
+/**
+ * The texts pi-ai uses when a model declines a request instead of failing:
+ * a content filter, a safety or recitation block, a guardrail, a refusal. A
+ * refusal is the model's answer, so it is neither retried nor passed on to the
+ * fallback model. pi-ai reports these only as text with stopReason "error".
+ * Every alternative starts with a fixed pi-ai prefix, so a provider error whose
+ * body merely mentions a filter or safety stays on the failure path, and so
+ * does a refusal pi-ai words differently.
+ */
+const REFUSAL_RE =
+	/^(?:Provider finish_reason: content_filter|The model refused to complete the request|[A-Za-z]+ prompt blocked: |Provider stopped with: (?:sensitive|refusal|content_filter(?:ed)?|guardrail_intervened|(?:image_)?(?:safety|recitation|prohibited_content)|blocklist|spii))/i;
+
+export function isRefusal(err: unknown): boolean {
+	return err instanceof Error && REFUSAL_RE.test(err.message);
 }
 
 /** The fallback model to use, as the caller's registry resolved it. */
@@ -143,15 +178,27 @@ export async function completeWithFallback(
 			// would retry the same model forever.
 			if (fallbackTried || !resolveFallback) break;
 			fallbackTried = true;
-			const fallback = await resolveFallback();
-			// A cancel while the fallback was being resolved (registry, auth lookup)
-			// is still a cancel, whether or not a fallback came out of it.
+			// Resolving the fallback is a recovery step (registry, auth lookup). When it
+			// fails, the primary's error is still the one to report; only a cancel
+			// wins over it.
+			let fallback: VisionCandidate | null = null;
+			try {
+				fallback = await resolveFallback();
+			} catch (err) {
+				if (isAbortError(err) || options.signal?.aborted) throw createAbortError();
+			}
+			// A cancel while the fallback was being resolved is still a cancel,
+			// whether or not a fallback came out of it.
 			if (options.signal?.aborted) throw createAbortError();
 			if (!fallback) break;
 			candidate = fallback;
-			settings.onFallback?.(lastErr);
+			try {
+				settings.onFallback?.(lastErr);
+			} catch {
+				// A failed notification must not cost the fallback attempt.
+			}
 		}
-		const attempts = 1 + Math.max(0, settings.retryMax);
+		const attempts = 1 + (Number.isFinite(settings.retryMax) ? Math.max(0, Math.trunc(settings.retryMax)) : 0);
 		for (let attempt = 0; attempt < attempts; attempt++) {
 			let failure: unknown;
 			try {
@@ -166,13 +213,16 @@ export async function completeWithFallback(
 				}
 				failure = errorFromResponse(response);
 			} catch (err) {
-				failure = err;
+				// A thrown error gets the same leading-status treatment as a resolved one.
+				failure = withLeadingStatus(err);
 			}
 			lastErr = failure;
 			if (isAbortError(failure)) throw failure;
 			// A cancel racing a provider failure must still surface as cancellation,
 			// not as the last transient error (review: error misclassification).
 			if (options.signal?.aborted) throw createAbortError();
+			// A refusal is an answer, not a failure: no retry, no other provider.
+			if (isRefusal(failure)) throw failure;
 			if (!isTransientVisionError(failure)) break; // hard error → try the next candidate
 			if (attempt + 1 < attempts) {
 				const slept = await sleepWithAbort(delayMs(attempt), options.signal);
