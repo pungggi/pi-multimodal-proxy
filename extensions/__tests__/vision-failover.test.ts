@@ -12,6 +12,7 @@ import {
 	completeWithFallback,
 	errorFromResponse,
 	pickFallbackModel,
+	withLeadingStatus,
 	type FailoverSettings,
 	type VisionCallOptions,
 	type VisionCandidate,
@@ -440,6 +441,72 @@ describe("vision-failover: fallback notification", () => {
 		});
 
 		assert.equal(notices, 0);
+	});
+});
+
+describe("vision-failover: a refusal is an answer", () => {
+	for (const wording of [
+		"Provider finish_reason: content_filter",
+		"The model refused to complete the request",
+		"Provider stopped with: sensitive",
+	]) {
+		it(`does not retry or fail over on: ${wording}`, async () => {
+			const primary = scripted("primary", [providerError(wording)]);
+			const fallback = scripted("fb", [ok("FALLBACK ANSWER")]);
+			let notices = 0;
+
+			await assert.rejects(
+				completeWithFallback(primary, fallbackOf(primary, fallback), {}, {
+					...settings({ retryMax: 2 }),
+					onFallback: () => {
+						notices++;
+					},
+				}),
+				(err: Error) => err.message === wording,
+			);
+			assert.equal(primary.calls.length, 1);
+			assert.equal(fallback.calls.length, 0);
+			assert.equal(notices, 0);
+		});
+	}
+
+	it("the same when the refusal arrives as a thrown error", async () => {
+		const primary = scripted("primary", [new Error("Provider finish_reason: content_filter")]);
+		const fallback = scripted("fb", [ok("FALLBACK ANSWER")]);
+
+		await assert.rejects(completeWithFallback(primary, fallbackOf(primary, fallback), {}, settings({ retryMax: 2 })), /content_filter/);
+		assert.equal(fallback.calls.length, 0);
+	});
+});
+
+describe("vision-failover: thrown and resolved failures are classified alike", () => {
+	it("retries a thrown error whose message starts with a status, like the resolved one", async () => {
+		const thrown = scripted("primary", [new Error("503: upstream capacity full")]);
+		await assert.rejects(completeWithFallback(thrown, null, {}, settings({ retryMax: 1 })));
+		assert.equal(thrown.calls.length, 2);
+
+		const resolved = scripted("primary", [providerError("503: upstream capacity full")]);
+		await assert.rejects(completeWithFallback(resolved, null, {}, settings({ retryMax: 1 })));
+		assert.equal(resolved.calls.length, 2);
+	});
+
+	it("leaves an error untouched that has a status or no leading one", () => {
+		const ownStatus = hardError();
+		const noNumber = new Error("fetch failed");
+		const notAStatus = new Error("500 images could not be decoded");
+		assert.equal(withLeadingStatus(ownStatus), ownStatus);
+		assert.equal(withLeadingStatus(noNumber), noNumber);
+		assert.equal(withLeadingStatus(notAStatus), notAStatus);
+		assert.equal(withLeadingStatus("provider exploded"), "provider exploded");
+	});
+
+	it("tags a wrapped error with the status and keeps name and cause", () => {
+		const original = new Error("429: {\"type\":\"rate_limit_error\"}");
+		const tagged = withLeadingStatus(original) as Error & { status?: number };
+
+		assert.equal(statusOf(tagged), 429);
+		assert.equal(tagged.name, "Error");
+		assert.equal((tagged as Error & { cause?: unknown }).cause, original);
 	});
 });
 

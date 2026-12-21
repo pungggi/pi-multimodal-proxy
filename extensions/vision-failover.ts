@@ -65,17 +65,42 @@ export interface FailoverSettings {
  * AssistantMessage whose stopReason is "error" and whose errorMessage carries
  * the provider's text. Read as an answer, that is an empty response.
  */
+/** pi-ai puts the HTTP status in front of its provider messages ("429: {…}", older builds "429 {…}"). */
+const LEADING_STATUS = /^(\d{3})(?::|\s+(?=[{"']))/;
+
+/**
+ * Carry the leading HTTP status of an error message on the error itself, so the
+ * status-code classification applies the same way to a thrown error and to one
+ * pi-ai resolved. Only an error without a status of its own is wrapped, and only
+ * when a separator follows the digits: a message that merely starts with a
+ * number ("500 images could not be decoded") carries no status.
+ */
+export function withLeadingStatus(err: unknown): unknown {
+	if (!(err instanceof Error)) return err;
+	const status = LEADING_STATUS.exec(err.message)?.[1];
+	if (!status || "status" in err || "statusCode" in err) return err;
+	const tagged = new Error(err.message, { cause: err }) as Error & { status?: number };
+	tagged.name = err.name;
+	tagged.stack = err.stack;
+	tagged.status = Number(status);
+	return tagged;
+}
+
 export function errorFromResponse(response: AssistantMessage): Error {
-	const message = response.errorMessage || "vision model stopped with an error";
-	const error = new Error(message) as Error & { status?: number };
-	// pi-ai prefixes provider errors with the HTTP status ("429: {…}"). Carry it
-	// so the status-code classification applies exactly as it does to thrown
-	// API errors, even when the body text has no recognizable keyword.
-	// The separator is part of the pattern: a message that merely starts with a
-	// number ("500 images could not be decoded") carries no status.
-	const status = /^(\d{3})(?::|\s+(?=[{"']))/.exec(message)?.[1];
-	if (status) error.status = Number(status);
-	return error;
+	return withLeadingStatus(new Error(response.errorMessage || "vision model stopped with an error")) as Error;
+}
+
+/**
+ * Wordings pi-ai uses when a model declines a request instead of failing:
+ * content filter, refusal, "sensitive". A refusal is the model's answer, so it
+ * is neither retried nor passed on to the fallback model. pi-ai reports these
+ * only as text with stopReason "error"; an unknown wording takes the normal
+ * failure path.
+ */
+const REFUSAL_RE = /content_filter|refused to complete the request|stopped with:\s*sensitive|\bSAFETY\b|PROHIBITED_CONTENT/i;
+
+export function isRefusal(err: unknown): boolean {
+	return err instanceof Error && REFUSAL_RE.test(err.message);
 }
 
 /** The fallback model to use, as the caller's registry resolved it. */
@@ -180,13 +205,16 @@ export async function completeWithFallback(
 				}
 				failure = errorFromResponse(response);
 			} catch (err) {
-				failure = err;
+				// A thrown error gets the same leading-status treatment as a resolved one.
+				failure = withLeadingStatus(err);
 			}
 			lastErr = failure;
 			if (isAbortError(failure)) throw failure;
 			// A cancel racing a provider failure must still surface as cancellation,
 			// not as the last transient error (review: error misclassification).
 			if (options.signal?.aborted) throw createAbortError();
+			// A refusal is an answer, not a failure: no retry, no other provider.
+			if (isRefusal(failure)) throw failure;
 			if (!isTransientVisionError(failure)) break; // hard error → try the next candidate
 			if (attempt + 1 < attempts) {
 				const slept = await sleepWithAbort(delayMs(attempt), options.signal);

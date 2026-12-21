@@ -26,6 +26,7 @@ jobs:
       - run: npm run typecheck
       - name: Verify packed tarball
         run: |
+          set -o pipefail
           npm pack --dry-run 2>&1 | tee pack.log
           # `! grep` cannot fail a `bash -e` step (errexit ignores inverted
           # statuses), so the check is spelled out. No `\b` in front of the
@@ -34,4 +35,4 @@ jobs:
             echo "::error::test or CI files ended up in the tarball"
             exit 1
           fi
-          grep -E 'extensions/vision-proxy\.ts' pack.log
+          grep -E 'extensions/vision-(proxy|failover)\.ts' pack.log

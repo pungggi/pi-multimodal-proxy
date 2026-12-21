@@ -4078,7 +4078,9 @@ async function resizeInWorker(
 
 	const { result, reusable } = await runCropTask(
 		worker,
-		{ op: "resize", bytes: ab, targetDim, quality, mimeType: "image/jpeg", maxDim: MAX_IMAGE_DIMENSION },
+		// The worker body is a separate realm and cannot see jpegQuality, so hand it
+		// a value ImageScript accepts (an integer in 1..100), as resizeInThread does.
+		{ op: "resize", bytes: ab, targetDim, quality: jpegQuality(quality ?? 88), mimeType: "image/jpeg", maxDim: MAX_IMAGE_DIMENSION },
 		timeoutMs,
 	);
 	if (reusable) releaseWorker(worker);
@@ -4230,10 +4232,12 @@ async function loadImghash(): Promise<ImghashApi | null> {
 		// Native ESM exposes the CommonJS API only as `default`; jiti also copies its
 		// members to the top level. Accept both, so pHash does not silently turn off
 		// when the host changes loaders.
-		const mod = (await import("imghash")) as unknown as { default?: ImghashApi } & Partial<ImghashApi>;
-		const api = mod.default ?? mod;
-		if (typeof api?.hash !== "function") return null;
-		_imghash = api as ImghashApi;
+		const mod = (await import("imghash")) as unknown as { default?: Partial<ImghashApi> } & Partial<ImghashApi>;
+		// Whichever shape carries the callable is the API: `default` under native ESM,
+		// the namespace itself under jiti.
+		const api = [mod.default, mod].find((candidate): candidate is ImghashApi => typeof candidate?.hash === "function");
+		if (!api) return null;
+		_imghash = api;
 		return _imghash;
 	} catch {
 		// imghash is optional: without the module pHash simply stays off, as it
