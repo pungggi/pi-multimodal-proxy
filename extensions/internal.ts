@@ -4042,7 +4042,9 @@ export function overUploadDim(
  * a plain number: clamp and round before handing it over.
  */
 function jpegQuality(quality: number): JPEGQuality {
-	return Math.min(100, Math.max(1, Math.round(quality))) as JPEGQuality;
+	// NaN would pass both clamps and make ImageScript throw.
+	const rounded = Number.isFinite(quality) ? Math.round(quality) : 88;
+	return Math.min(100, Math.max(1, rounded)) as JPEGQuality;
 }
 
 /** In-thread decode → resize → JPEG encode, mirroring cropInThread. */

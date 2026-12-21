@@ -11,6 +11,7 @@ import { describe, it } from "node:test";
 import {
 	completeWithFallback,
 	errorFromResponse,
+	isRefusal,
 	pickFallbackModel,
 	withLeadingStatus,
 	type FailoverSettings,
@@ -449,6 +450,12 @@ describe("vision-failover: a refusal is an answer", () => {
 		"Provider finish_reason: content_filter",
 		"The model refused to complete the request",
 		"Provider stopped with: sensitive",
+		"Provider stopped with: content_filtered",
+		"Provider stopped with: guardrail_intervened",
+		"Provider stopped with: SAFETY",
+		"Provider stopped with: IMAGE_SAFETY",
+		"Provider stopped with: BLOCKLIST",
+		"Google prompt blocked: OTHER",
 	]) {
 		it(`does not retry or fail over on: ${wording}`, async () => {
 			const primary = scripted("primary", [providerError(wording)]);
@@ -471,11 +478,29 @@ describe("vision-failover: a refusal is an answer", () => {
 	}
 
 	it("the same when the refusal arrives as a thrown error", async () => {
-		const primary = scripted("primary", [new Error("Provider finish_reason: content_filter")]);
+		const primary = scripted("primary", [new Error("Google prompt blocked: OTHER")]);
 		const fallback = scripted("fb", [ok("FALLBACK ANSWER")]);
 
-		await assert.rejects(completeWithFallback(primary, fallbackOf(primary, fallback), {}, settings({ retryMax: 2 })), /content_filter/);
+		await assert.rejects(completeWithFallback(primary, fallbackOf(primary, fallback), {}, settings({ retryMax: 2 })), /prompt blocked/);
 		assert.equal(fallback.calls.length, 0);
+	});
+
+	it("a provider failure that merely mentions a filter or safety is not a refusal", async () => {
+		for (const message of [
+			"503: The safety checker is temporarily unavailable",
+			'429 {"error":"content_filter_service_busy"}',
+			"429: The model refused to complete the request",
+		]) {
+			const primary = scripted("primary", [providerError(message), providerError(message)]);
+
+			await assert.rejects(completeWithFallback(primary, null, {}, settings({ retryMax: 1 })), (err: Error) => err.message === message);
+			assert.equal(primary.calls.length, 2, message);
+		}
+	});
+
+	it("a value that is not an Error is never a refusal", () => {
+		assert.equal(isRefusal("content_filter"), false);
+		assert.equal(isRefusal(null), false);
 	});
 });
 
@@ -490,23 +515,33 @@ describe("vision-failover: thrown and resolved failures are classified alike", (
 		assert.equal(resolved.calls.length, 2);
 	});
 
-	it("leaves an error untouched that has a status or no leading one", () => {
-		const ownStatus = hardError();
+	it("leaves an error untouched that has a status of its own or no leading one", () => {
+		const ownStatus = Object.assign(new Error("401: bad key"), { status: 401 });
+		const ownStatusCode = Object.assign(new Error("401: bad key"), { statusCode: 401 });
 		const noNumber = new Error("fetch failed");
 		const notAStatus = new Error("500 images could not be decoded");
 		assert.equal(withLeadingStatus(ownStatus), ownStatus);
+		assert.equal(withLeadingStatus(ownStatusCode), ownStatusCode);
 		assert.equal(withLeadingStatus(noNumber), noNumber);
 		assert.equal(withLeadingStatus(notAStatus), notAStatus);
 		assert.equal(withLeadingStatus("provider exploded"), "provider exploded");
 	});
 
-	it("tags a wrapped error with the status and keeps name and cause", () => {
-		const original = new Error("429: {\"type\":\"rate_limit_error\"}");
-		const tagged = withLeadingStatus(original) as Error & { status?: number };
+	it("tags an error whose own status is not a number the classification can read", () => {
+		for (const own of [undefined, null, "503"]) {
+			const tagged = withLeadingStatus(Object.assign(new Error("503: x"), { status: own })) as Error & { status?: number };
+			assert.equal(statusOf(tagged), 503);
+		}
+	});
+
+	it("tags a wrapped error with the status and keeps name, cause and extra properties", () => {
+		const original = Object.assign(new Error('429: {"type":"rate_limit_error"}'), { code: "rate_limit" });
+		const tagged = withLeadingStatus(original) as Error & { status?: number; code?: string; cause?: unknown };
 
 		assert.equal(statusOf(tagged), 429);
 		assert.equal(tagged.name, "Error");
-		assert.equal((tagged as Error & { cause?: unknown }).cause, original);
+		assert.equal(tagged.code, "rate_limit");
+		assert.equal(tagged.cause, original);
 	});
 });
 

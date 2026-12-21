@@ -59,45 +59,53 @@ export interface FailoverSettings {
 	delayMs?: (attempt: number) => number;
 }
 
-/**
- * The failure behind a response pi-ai resolved instead of thrown. pi-ai does
- * not throw for HTTP 429/5xx or network errors: it ends the stream with an
- * AssistantMessage whose stopReason is "error" and whose errorMessage carries
- * the provider's text. Read as an answer, that is an empty response.
- */
 /** pi-ai puts the HTTP status in front of its provider messages ("429: {…}", older builds "429 {…}"). */
 const LEADING_STATUS = /^(\d{3})(?::|\s+(?=[{"']))/;
 
 /**
  * Carry the leading HTTP status of an error message on the error itself, so the
  * status-code classification applies the same way to a thrown error and to one
- * pi-ai resolved. Only an error without a status of its own is wrapped, and only
- * when a separator follows the digits: a message that merely starts with a
- * number ("500 images could not be decoded") carries no status.
+ * pi-ai resolved. Only an error without a usable status of its own is wrapped,
+ * and only when a separator follows the digits: a message that merely starts
+ * with a number ("500 images could not be decoded") carries no status.
  */
 export function withLeadingStatus(err: unknown): unknown {
 	if (!(err instanceof Error)) return err;
 	const status = LEADING_STATUS.exec(err.message)?.[1];
-	if (!status || "status" in err || "statusCode" in err) return err;
+	if (!status) return err;
+	// Only a finite number counts as the error's own status: undefined, null or
+	// a string is what the classification ignores, so it must not block the tag.
+	const { status: own, statusCode } = err as Error & { status?: unknown; statusCode?: unknown };
+	if ([own, statusCode].some((value) => typeof value === "number" && Number.isFinite(value))) return err;
 	const tagged = new Error(err.message, { cause: err }) as Error & { status?: number };
+	Object.assign(tagged, err); // keep the provider's extra properties (code, response, …)
 	tagged.name = err.name;
 	tagged.stack = err.stack;
 	tagged.status = Number(status);
 	return tagged;
 }
 
+/**
+ * The failure behind a response pi-ai resolved instead of thrown. pi-ai does
+ * not throw for HTTP 429/5xx or network errors: it ends the stream with an
+ * AssistantMessage whose stopReason is "error" and whose errorMessage carries
+ * the provider's text. Read as an answer, that is an empty response.
+ */
 export function errorFromResponse(response: AssistantMessage): Error {
 	return withLeadingStatus(new Error(response.errorMessage || "vision model stopped with an error")) as Error;
 }
 
 /**
- * Wordings pi-ai uses when a model declines a request instead of failing:
- * content filter, refusal, "sensitive". A refusal is the model's answer, so it
- * is neither retried nor passed on to the fallback model. pi-ai reports these
- * only as text with stopReason "error"; an unknown wording takes the normal
- * failure path.
+ * The texts pi-ai uses when a model declines a request instead of failing:
+ * a content filter, a safety or recitation block, a guardrail, a refusal. A
+ * refusal is the model's answer, so it is neither retried nor passed on to the
+ * fallback model. pi-ai reports these only as text with stopReason "error".
+ * Every alternative starts with a fixed pi-ai prefix, so a provider error whose
+ * body merely mentions a filter or safety stays on the failure path, and so
+ * does a refusal pi-ai words differently.
  */
-const REFUSAL_RE = /content_filter|refused to complete the request|stopped with:\s*sensitive|\bSAFETY\b|PROHIBITED_CONTENT/i;
+const REFUSAL_RE =
+	/^(?:Provider finish_reason: content_filter|The model refused to complete the request|[A-Za-z]+ prompt blocked: |Provider stopped with: (?:sensitive|refusal|content_filter(?:ed)?|guardrail_intervened|(?:image_)?(?:safety|recitation|prohibited_content)|blocklist|spii))/i;
 
 export function isRefusal(err: unknown): boolean {
 	return err instanceof Error && REFUSAL_RE.test(err.message);

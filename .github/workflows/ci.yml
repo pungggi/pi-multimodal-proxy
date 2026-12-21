@@ -35,4 +35,10 @@ jobs:
             echo "::error::test or CI files ended up in the tarball"
             exit 1
           fi
-          grep -E 'extensions/vision-(proxy|failover)\.ts' pack.log
+          # One check per runtime module: vision-proxy.ts imports the other.
+          for f in extensions/vision-proxy.ts extensions/vision-failover.ts; do
+            if ! grep -F "$f" pack.log; then
+              echo "::error::$f missing from the tarball"
+              exit 1
+            fi
+          done
